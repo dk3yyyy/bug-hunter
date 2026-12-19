@@ -1,6 +1,8 @@
 // Structured-output helpers.
 // Wraps the AI SDK's structured output (generateText + Output.object; the old
 // generateObject is deprecated since SDK 7) with retry + one-shot JSON repair.
+// OpenAI-compatible gateways that reject json_schema get the schema in the
+// prompt and the same retry/repair/validation loop without Output.object.
 // Never logs or includes API keys anywhere.
 
 import { generateText, Output } from "ai";
@@ -188,10 +190,18 @@ export async function generateStructured<T>(opts: {
   label?: string;
   /** Hard per-call timeout in ms (default 120s). */
   timeoutMs?: number;
+  /**
+   * Use the provider's native JSON Schema structured output. Set false for
+   * OpenAI-compatible gateways (DeepSeek, OpenRouter, Ollama, OpenCode Go, custom)
+   * that reject `response_format: json_schema`; those get the schema in the prompt
+   * and a validated JSON parse instead.
+   */
+  nativeStructuredOutput?: boolean;
   /** Called after every call that reports token usage — including failed ones. */
   onUsage?: (usage: CallUsage) => void;
 }): Promise<T> {
   const { model, schema, system, prompt, label, onUsage } = opts;
+  const nativeStructured = opts.nativeStructuredOutput !== false;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
   const maxAttempts = 3;
   let lastError: unknown = null;
@@ -199,6 +209,10 @@ export async function generateStructured<T>(opts: {
     const u = usageFrom(source);
     if (u && onUsage) onUsage(u);
   };
+  const schemaPrompt =
+    `\n\nReturn ONLY one valid JSON object matching this JSON Schema. No markdown, no prose.\n` +
+    JSON.stringify(z.toJSONSchema(schema));
+  const jsonPrompt = prompt + schemaPrompt;
   const timedOut = (): Error => {
     const e = new Error(
       `generateStructured${label ? ` (${label})` : ""}: model call timed out after ${Math.round(timeoutMs / 1000)}s`,
@@ -211,9 +225,9 @@ export async function generateStructured<T>(opts: {
     try {
       const result = await generateText({
         model,
-        output: Output.object({ schema }),
+        ...(nativeStructured ? { output: Output.object({ schema }) } : {}),
         system,
-        prompt,
+        prompt: nativeStructured ? prompt : jsonPrompt,
         temperature: 0.1,
         maxOutputTokens: 8192,
         // One retry policy (ours, below), with errors we can read: the SDK's own
@@ -222,7 +236,11 @@ export async function generateStructured<T>(opts: {
         abortSignal: AbortSignal.timeout(timeoutMs),
       });
       report(result);
-      return result.output as T;
+      if (nativeStructured) return result.output as T;
+      const parsed = repairJson(schema, result.text);
+      if (parsed.ok) return parsed.value;
+      lastError = new Error(parsed.error);
+      break;
     } catch (err) {
       lastError = err;
       report(err);
@@ -249,9 +267,7 @@ export async function generateStructured<T>(opts: {
     const result = await generateText({
       model,
       system,
-      prompt:
-        `${prompt}\n\nReturn ONLY valid JSON matching the schema. No markdown, no prose.` +
-        (hint ? `\n\nYour previous answer failed validation with this error; fix it:\n${hint}` : ""),
+      prompt: jsonPrompt + (hint ? `\n\nYour previous answer failed validation with this error; fix it:\n${hint}` : ""),
       temperature: 0,
       maxOutputTokens: 8192,
       maxRetries: 0,

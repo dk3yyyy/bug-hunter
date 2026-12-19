@@ -34,7 +34,13 @@ import {
 import { runHunt, type HuntDeps, type HuntResult } from "./hunt/pipeline";
 import { formatLintFindings, runLinters } from "./lint";
 import { costOf, formatUsd } from "./cost";
-import { resolveModelConfig, type LlmProvider, type ModelConfig, type ModelEnv } from "./llm/config";
+import {
+  resolveModelConfig,
+  supportsNativeStructuredOutput,
+  type LlmProvider,
+  type ModelConfig,
+  type ModelEnv,
+} from "./llm/config";
 import { generateStructured } from "./llm/structured";
 import { modelFromConfig } from "./llm/factory";
 import { loadAllPrompts } from "./prompts";
@@ -871,6 +877,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "review",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     verify: ({ system, user }) =>
@@ -880,6 +887,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "verify",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     seance: ({ system, user }) =>
@@ -889,6 +897,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "seance",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
   };

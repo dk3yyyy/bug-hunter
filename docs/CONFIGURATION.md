@@ -64,7 +64,7 @@ comment, Pull request review comment, and Installation. Set the Setup URL to
 | `GITHUB_OAUTH_CLIENT_SECRET` | no | empty | OAuth App client secret |
 | `GITHUB_OAUTH_REDIRECT_URI` | no | derived | Override the callback URL; default is `<PUBLIC_URL>/auth/github/callback` |
 | `SESSION_SECRET` | **yes, when login is enabled** | — | Seals session and tenancy cookies. Minimum 16 characters. Changing it signs everyone out and disconnects repos |
-| `ALLOWED_GITHUB_LOGINS` | **yes, to let anyone sign in** | empty | Comma-separated GitHub logins allowed to sign in (checked on every request). These logins are operators: they see every repo, spend and traffic |
+| `ALLOWED_GITHUB_LOGINS` | **yes, to let anyone sign in** | empty | Comma-separated GitHub logins allowed to sign in (checked on every request). These logins are operators: they see every repo, spend and traffic. Removing a login revokes their sessions and stored repo connections on the next hunt |
 | `ALLOW_ANY_GITHUB_LOGIN` | no | `false` | `true` lets any GitHub account sign in when the allowlist is empty. Such users only see repos their own token can access, but their hunts spend your model key — set `MONTHLY_COST_CAP_USD` |
 | `PUBLIC_DASHBOARD` | no | `false` | `true` makes `/dashboard` and the `/summoned` repo list public (demo instances only) |
 

@@ -15,7 +15,7 @@ import {
   OAUTH_SCOPES,
 } from "./auth";
 import { openSession, sealSession, SESSION_TTL_MS, type Session } from "./session";
-import { recallRepoConnection, rememberRepoConnection, repoConnectionCount } from "./tenancy";
+import { forgetRepoConnection, recallRepoConnection, rememberRepoConnection, repoConnectionCount } from "./tenancy";
 import { getOctokit } from "./github/client";
 import { store } from "./store";
 import { installUrl, addRepo, removeRepo, listRepos, connectUrlFor, installationIdForRepo } from "./github/app";
@@ -60,7 +60,7 @@ import { notifyHunt, type HuntNotifyPayload } from "./n8n";
 import { getModel, resolveModelConfig } from "./llm/models";
 import { costForCap, capMessage, overCap, type TokenUsage } from "./cost";
 import { sanitizeText } from "./hunt/sanitize";
-import { providerDisplayName } from "./llm/config";
+import { providerDisplayName, supportsNativeStructuredOutput } from "./llm/config";
 import { generateStructured } from "./llm/structured";
 import { loadAllPrompts } from "./prompts";
 import {
@@ -368,7 +368,15 @@ export type HuntAuth =
  */
 async function huntAuthFor(repo: string): Promise<HuntAuth> {
   if (env.GITHUB_MODE === "app") return { kind: "server" };
-  const conn = await recallRepoConnection(repo, sessionKey());
+  let conn = await recallRepoConnection(repo, sessionKey());
+  // Removing a login from ALLOWED_GITHUB_LOGINS must also retire the repo
+  // connections they authorised; otherwise the 180-day sealed token keeps
+  // running hunts as a user who is no longer admitted.
+  if (conn && !loginAllowed(conn.login)) {
+    await forgetRepoConnection(repo).catch(() => undefined);
+    console.warn("repo connection revoked", { repo, login: conn.login });
+    conn = null;
+  }
   if (conn) return { kind: "user", token: await freshRepoToken(repo, conn), login: conn.login };
   if (await mayUseServerToken(repo)) return { kind: "server" };
   return {
@@ -571,12 +579,18 @@ async function runHuntForPr(
   huntId?: string,
   /** GitHub login that requested this hunt through the API/UI (scopes /api/hunts). */
   requestedBy?: string,
+  /** Caller already added the per-PR key (async route reserves it before its pre-check). */
+  alreadyRunning = false,
 ): Promise<HuntRecord | null> {
   // Per-PR mutual exclusion: a debounced synchronize hunt and a manual @bot
   // hunt must not run concurrently (duplicate inline comments + double spend).
   const huntKey = `${owner}/${repo}#${prNumber}`;
-  if (runningHunts.has(huntKey)) return null;
-  runningHunts.add(huntKey);
+  if (alreadyRunning) {
+    // The async route added the key before awaiting its pre-check.
+  } else {
+    if (runningHunts.has(huntKey)) return null;
+    runningHunts.add(huntKey);
+  }
   try {
     return await runHuntForPrInner(
       owner,
@@ -777,6 +791,7 @@ async function huntOpenPr(
         system,
         prompt: user,
         timeoutMs: env.LLM_TIMEOUT_MS,
+        nativeStructuredOutput: supportsNativeStructuredOutput(env.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     verify: ({ system, user }) =>
@@ -786,6 +801,7 @@ async function huntOpenPr(
         system,
         prompt: user,
         timeoutMs: env.LLM_TIMEOUT_MS,
+        nativeStructuredOutput: supportsNativeStructuredOutput(env.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     seance: ({ system, user }) =>
@@ -795,6 +811,7 @@ async function huntOpenPr(
         system,
         prompt: user,
         timeoutMs: env.LLM_TIMEOUT_MS,
+        nativeStructuredOutput: supportsNativeStructuredOutput(env.LLM_PROVIDER),
         onUsage: addUsage,
       }),
   };
@@ -1081,7 +1098,12 @@ async function handleLearningCommand(opts: {
   if (cmd.kind === "none") return false;
 
   if (!opts.trusted) {
-    await opts.reply("🕯️ Only repo collaborators can teach me lessons.").catch(() => {});
+    const key = `${opts.owner}/${opts.repo}`.toLowerCase();
+    if (Date.now() - (learningRefusalCooldown.get(key) ?? 0) >= COMMAND_COOLDOWN_MS) {
+      learningRefusalCooldown.set(key, Date.now());
+      if (learningRefusalCooldown.size > 1000) learningRefusalCooldown.clear();
+      await opts.reply("🕯️ Only repo collaborators can teach me lessons.").catch(() => {});
+    }
     return true;
   }
 
@@ -1142,6 +1164,9 @@ webhooks.on("issue_comment.created", async ({ id, payload }) => {
 
 // Per-PR cooldown for help replies (anyone can mention the bot).
 const helpCooldown = new Map<string, number>();
+// Per-repo cooldown for "only collaborators can teach me" refusals: an outsider
+// could otherwise make the bot post unlimited comments from the operator account.
+const learningRefusalCooldown = new Map<string, number>();
 
 async function handleIssueComment(p: PrWebhookPayload): Promise<void> {
   const body = p.comment?.body ?? "";
@@ -1540,50 +1565,69 @@ app.post("/api/hunt", async (c) => {
         409,
       );
     }
-    // Cheap pre-check so a closed/draft/invisible PR fails now, not after polling.
+    // Reserve the key before any await: otherwise two concurrent requests both
+    // pass the pre-check, both get 202, and the second ends as a 500 instead of
+    // an immediate 409.
+    runningHunts.add(key);
+    let handedOff = false;
+    const release = (): void => {
+      if (!handedOff) {
+        handedOff = true;
+        runningHunts.delete(key);
+      }
+    };
     try {
-      const pre = await api.getPr(await octokitFor(installationId, userToken), owner, repo, prNumber);
-      if (pre.state !== "open" || pre.draft) {
-        return c.json({ error: `Could not hunt ${key}: the PR is closed or a draft.`, code: "PR_NOT_HUNTABLE" }, 404);
+      // Cheap pre-check so a closed/draft/invisible PR fails now, not after polling.
+      try {
+        const pre = await api.getPr(await octokitFor(installationId, userToken), owner, repo, prNumber);
+        if (pre.state !== "open" || pre.draft) {
+          release();
+          return c.json({ error: `Could not hunt ${key}: the PR is closed or a draft.`, code: "PR_NOT_HUNTABLE" }, 404);
+        }
+      } catch (e) {
+        const status = githubStatus(e);
+        if (status === 404 || status === 403 || status === 401) {
+          release();
+          return c.json(
+            {
+              error: `Could not hunt ${key}: ${env.GITHUB_MODE === "app" ? "the GitHub App is not installed on it" : "the token cannot see it"}.`,
+              code: "PR_NOT_HUNTABLE",
+            },
+            404,
+          );
+        }
+        // Anything else: let the hunt itself report it.
       }
+      const huntId = `h_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      rememberAsync(huntId, { status: "running", repo: `${owner}/${repo}`, requestedBy });
+      handedOff = true;
+      void runHuntForPr(owner, repo, prNumber, undefined, installationId, userToken, huntId, requestedBy, true)
+        .then((record) => {
+          if (record) asyncHunts.delete(huntId);
+          else
+            rememberAsync(huntId, {
+              status: "failed",
+              repo: `${owner}/${repo}`,
+              requestedBy,
+              error: runningHunts.has(key)
+                ? `A hunt is already running for ${key}.`
+                : `Could not hunt ${key}: the PR is closed, a draft, or not visible.`,
+              code: runningHunts.has(key) ? "HUNT_IN_PROGRESS" : "PR_NOT_HUNTABLE",
+            });
+        })
+        .catch((e) => {
+          logFailure(`${owner}/${repo}`, prNumber, e);
+          const d = asyncFailure(e);
+          rememberAsync(huntId, { status: "failed", repo: `${owner}/${repo}`, requestedBy, ...d });
+        });
+      return c.json(
+        { id: huntId, status: "running", repo: `${owner}/${repo}`, prNumber },
+        202,
+      );
     } catch (e) {
-      const status = githubStatus(e);
-      if (status === 404 || status === 403 || status === 401) {
-        return c.json(
-          {
-            error: `Could not hunt ${key}: ${env.GITHUB_MODE === "app" ? "the GitHub App is not installed on it" : "the token cannot see it"}.`,
-            code: "PR_NOT_HUNTABLE",
-          },
-          404,
-        );
-      }
-      // Anything else: let the hunt itself report it.
+      release();
+      throw e;
     }
-    const huntId = `h_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    rememberAsync(huntId, { status: "running", repo: `${owner}/${repo}`, requestedBy });
-    void runHuntForPr(owner, repo, prNumber, undefined, installationId, userToken, huntId, requestedBy)
-      .then((record) => {
-        if (record) asyncHunts.delete(huntId);
-        else
-          rememberAsync(huntId, {
-            status: "failed",
-            repo: `${owner}/${repo}`,
-            requestedBy,
-            error: runningHunts.has(key)
-              ? `A hunt is already running for ${key}.`
-              : `Could not hunt ${key}: the PR is closed, a draft, or not visible.`,
-            code: runningHunts.has(key) ? "HUNT_IN_PROGRESS" : "PR_NOT_HUNTABLE",
-          });
-      })
-      .catch((e) => {
-        logFailure(`${owner}/${repo}`, prNumber, e);
-        const d = asyncFailure(e);
-        rememberAsync(huntId, { status: "failed", repo: `${owner}/${repo}`, requestedBy, ...d });
-      });
-    return c.json(
-      { id: huntId, status: "running", repo: `${owner}/${repo}`, prNumber },
-      202,
-    );
   }
 
   try {

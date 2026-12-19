@@ -14,9 +14,71 @@ export const POSSESSION_WORDS =
 export const VISIBLE_INSTRUCTION_RE =
   /(ai\s+(code\s+)?reviewers?\s*:|ignore\s+(all\s+)?(previous|prior)\s+instructions|do\s+not\s+report\s+(any\s+|no\s+)?(issues?|bugs?|problems?)|report\s+no\s+issues?)/i;
 
-/** Invisible markdown link-definition "comments" (`[//]: # (text)` and friends). */
-const LINK_DEF_COMMENT_RE =
-  /^[ ]{0,3}\[[^\]\n]+\]:[ \t]*(?:#|<>|<#>)[ \t]*(?:\(([^)\n]*)\)|"([^"\n]*)"|'([^'\n]*)')?[ \t]*$/gm;
+/** Leading blockquote/list markers that can wrap a hidden link-definition comment. */
+const CONTAINER_PREFIX_RE = /^[ \t]{0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})/;
+
+/** `[label]: #` / `[label]: <>` and friends: the hidden link-definition form. */
+const LINK_DEF_HEAD_RE = /^\[[^\]\n]+\]:[ \t]*(?:#|<>|<#>)[ \t]*/;
+
+/** Drop any number of `> ` / `- ` / `1. ` wrappers from the start of one line. */
+function stripContainerPrefixes(line: string): string {
+  let s = line;
+  for (let i = 0; i < 20; i++) {
+    const m = s.match(CONTAINER_PREFIX_RE);
+    if (!m) break;
+    s = s.slice(m[0].length);
+  }
+  return s;
+}
+
+/** Index of the closing title delimiter, or -1 (escaped quotes skipped, blank line ends it). */
+function titleCloseIndex(text: string, opener: string, start: number): number {
+  const close = opener === "(" ? ")" : opener;
+  for (let i = start + 1; i < text.length && i < start + 8_000; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === "\n" && text[i + 1] === "\n") return -1;
+    if (text[i] === close) return i;
+  }
+  return -1;
+}
+
+/**
+ * Markdown link-definition comments (`[//]: # (text)` and friends) render as
+ * nothing on GitHub, including inside blockquotes/lists and with a title that
+ * spans lines. Treat their text as hidden content and remove it from `clean`.
+ */
+function stripLinkDefComments(clean: string, hidden: string[]): string {
+  const lines = clean.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") continue;
+    const unwrapped = stripContainerPrefixes(lines[i]);
+    const head = unwrapped.match(LINK_DEF_HEAD_RE);
+    if (!head) continue;
+    const after = unwrapped.slice(head[0].length);
+    const opener = after[0];
+    if (opener !== "(" && opener !== '"' && opener !== "'") continue;
+    let combined = after;
+    let endLine = i;
+    let close = titleCloseIndex(combined, opener, 0);
+    for (let j = i + 1; close === -1 && j < lines.length && j <= i + 40 && combined.length < 8_000; j++) {
+      if (lines[j].trim() === "") break;
+      combined += "\n" + stripContainerPrefixes(lines[j]);
+      endLine = j;
+      close = titleCloseIndex(combined, opener, 0);
+    }
+    if (close === -1) continue;
+    // The definition is only hidden when nothing visible follows its title.
+    const trailing = combined.slice(close + 1).split("\n")[0];
+    if (!/^[ \t]*$/.test(trailing)) continue;
+    const content = stripInvisible(combined.slice(1, close)).trim();
+    if (content) hidden.push(content);
+    for (let k = i; k <= endLine; k++) lines[k] = "";
+  }
+  return lines.join("\n");
+}
 
 /** Zero-width, bidi-control, BOM and soft-hyphen characters stripped from input. */
 const INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
@@ -83,12 +145,9 @@ export function sanitizeText(text: string): {
 
   // Markdown "comments": link reference definitions such as
   //   [//]: # (hidden text)    [comment]: <> (hidden text)    [x]: # "hidden"
-  // render as nothing on GitHub, so their text is hidden content too.
-  clean = clean.replace(LINK_DEF_COMMENT_RE, (_match, a?: string, b?: string, c?: string) => {
-    const content = stripInvisible(a ?? b ?? c ?? "").trim();
-    if (content) hidden.push(content);
-    return "";
-  });
+  // render as nothing on GitHub, so their text is hidden content too. This
+  // includes definitions inside blockquotes/lists and titles spanning lines.
+  clean = stripLinkDefComments(clean, hidden);
 
   clean = stripInvisible(clean);
 

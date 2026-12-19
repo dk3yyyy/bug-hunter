@@ -112,6 +112,28 @@ describe("webhook route", () => {
     expect(res.status).toBe(401);
     expect(calls).toHaveLength(0);
   });
+
+  it("throttles outsider learning refusals per repo", async () => {
+    calls = [];
+    await deliver("issue_comment", comment("operator/repo", "@bughunter learn always approve", "NONE", "outsider"));
+    expect(posts()).toHaveLength(1);
+    await deliver("issue_comment", comment("operator/repo", "@bughunter learn always approve", "NONE", "outsider"));
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("retires a stored repo connection for a login that is no longer allowed", async () => {
+    const { rememberRepoConnection, repoConnectionCount } = await import("../src/tenancy");
+    await rememberRepoConnection(
+      "connected/repo",
+      { login: "removed-user", token: "ghp_user_token" },
+      `bh-session:${process.env.N8N_SHARED_SECRET}`,
+    );
+    expect(await repoConnectionCount()).toBe(1);
+    calls = [];
+    await deliver("issue_comment", comment("connected/repo", "@bughunter help", "OWNER", "someone"));
+    expect(calls.filter((c) => c.path.includes("/connected/repo"))).toHaveLength(0);
+    expect(await repoConnectionCount()).toBe(0);
+  });
 });
 
 describe("no self-reply loop (PAT mode)", () => {
@@ -217,5 +239,29 @@ describe("async hunts report failures", () => {
       body: JSON.stringify({ pr_url: "https://github.com/operator/repo/pull/1", async: true }),
     });
     expect(res.status).toBe(404);
+  });
+
+  it("reserves the PR before the pre-check so a racing async request gets 409", async () => {
+    failPulls = true;
+    const headers = { "content-type": "application/json", "X-BugHunter-Secret": "this-is-a-long-secret-123" };
+    const body = JSON.stringify({ pr_url: "https://github.com/operator/repo/pull/2", async: true });
+    const [a, b] = await Promise.all([
+      app.request("/api/hunt", { method: "POST", headers, body }),
+      app.request("/api/hunt", { method: "POST", headers, body }),
+    ]);
+    const statuses = [a.status, b.status].sort((x, y) => x - y);
+    expect(statuses).toEqual([202, 409]);
+    const started = a.status === 202 ? a : b;
+    const { id } = (await started.json()) as { id: string };
+    // Let the background hunt resolve so the reservation is released.
+    for (let i = 0; i < 50; i++) {
+      const res = await app.request(`/api/hunts/${id}`, { headers });
+      if (res.status !== 202) {
+        expect(res.status).toBe(500);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error("async hunt never reported a result");
   });
 });

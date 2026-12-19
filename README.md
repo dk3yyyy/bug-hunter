@@ -183,7 +183,8 @@ the signed-in user's token, so GitHub enforces exactly the repos and webhooks th
 user may touch.
 
 Sign-in is **closed by default**: only logins in `ALLOWED_GITHUB_LOGINS=you,teammate`
-can sign in, and the list is re-checked on every request. To run an open instance
+can sign in, and the list is re-checked on every request. Removing a login also
+retires the repo connections they authorised. To run an open instance
 where any GitHub account may connect its repos (and spend your model key), set
 `ALLOW_ANY_GITHUB_LOGIN=true` — and set `MONTHLY_COST_CAP_USD`. Accounts that get in
 that way only see hunts and learnings for repos their own token can access.

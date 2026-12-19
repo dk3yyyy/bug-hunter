@@ -38,7 +38,7 @@ missing variable **names** (never values). The minimum for a first run is:
 ```dotenv
 GITHUB_MODE=pat
 GITHUB_TOKEN=github_pat_...
-GITHUB_WEBHOOK_SECRET=any-random-string
+GITHUB_WEBHOOK_SECRET=<random, at least 16 characters>
 
 N8N_SHARED_SECRET=<a random string, at least 16 characters>
 
@@ -54,7 +54,8 @@ python3 -c "import secrets; print(secrets.token_hex(24))"
 ```
 
 `GITHUB_WEBHOOK_SECRET` is required even when you trigger hunts manually, because
-the webhook route is always mounted. Any random string works for now.
+the webhook route is always mounted. Use at least 16 random characters; short
+values and documented placeholders are rejected at boot.
 
 Using a different provider? Set `LLM_PROVIDER`, `LLM_API_KEY`, and
 `LLM_MODEL_REVIEW` instead of the Gemini variables. See

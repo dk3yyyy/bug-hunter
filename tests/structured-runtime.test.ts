@@ -7,6 +7,7 @@ import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { z } from "zod";
 import { generateStructured, isFatalProviderError, usageFrom } from "../src/llm/structured";
+import { supportsNativeStructuredOutput } from "../src/llm/config";
 
 const schema = z.object({ count: z.number() });
 
@@ -44,6 +45,48 @@ describe("generateStructured (AI SDK v7 runtime)", () => {
     expect(usage).toEqual([{ inputTokens: 100, outputTokens: 20 }]);
     // maxOutputTokens reaches the provider (v4's maxTokens was silently dropped).
     expect(model.doGenerateCalls[0].maxOutputTokens).toBe(8192);
+  });
+
+  it("prompts for JSON instead of native json_schema for OpenAI-compatible providers", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: textResult('```json\n{"count": 7}\n```', 100, 20),
+    });
+    const usage: Array<{ inputTokens: number; outputTokens: number }> = [];
+    const out = await generateStructured({
+      model,
+      schema,
+      system: "sys",
+      prompt: "give me a count",
+      nativeStructuredOutput: false,
+      onUsage: (u) => usage.push(u),
+    });
+    expect(out).toEqual({ count: 7 });
+    expect(model.doGenerateCalls).toHaveLength(1);
+    // Nothing that DeepSeek would reject as response_format json_schema.
+    expect(model.doGenerateCalls[0].responseFormat).toBeUndefined();
+    const sent = JSON.stringify(model.doGenerateCalls[0].prompt);
+    expect(sent).toContain("JSON Schema");
+    expect(sent).toContain("additionalProperties");
+    expect(usage).toEqual([{ inputTokens: 100, outputTokens: 20 }]);
+  });
+
+  it("repairs malformed prompt-only JSON once and counts both calls", async () => {
+    const m2 = new MockLanguageModelV4({
+      doGenerate: [textResult('{"count": "three"}', 100, 20), textResult('{"count": 3}', 120, 10)],
+    });
+    const usage: Array<{ inputTokens: number; outputTokens: number }> = [];
+    const out = await generateStructured({
+      model: m2,
+      schema,
+      system: "sys",
+      prompt: "give me a count",
+      nativeStructuredOutput: false,
+      onUsage: (u) => usage.push(u),
+    });
+    expect(out).toEqual({ count: 3 });
+    expect(m2.doGenerateCalls).toHaveLength(2);
+    expect(JSON.stringify(m2.doGenerateCalls[1].prompt)).toContain("failed validation");
+    expect(usage.reduce((a, u) => a + u.inputTokens + u.outputTokens, 0)).toBe(250);
   });
 
   it("repairs malformed output once and counts BOTH calls' tokens", async () => {
@@ -86,6 +129,12 @@ describe("generateStructured (AI SDK v7 runtime)", () => {
 });
 
 describe("error classification", () => {
+  it("uses native structured output only for providers whose SDK supports json_schema", () => {
+    for (const p of ["google", "openai", "anthropic"] as const) expect(supportsNativeStructuredOutput(p)).toBe(true);
+    for (const p of ["deepseek", "openrouter", "opencode", "ollama", "openai-compatible"] as const)
+      expect(supportsNativeStructuredOutput(p)).toBe(false);
+  });
+
   it("treats 401/402/403/404 and billing text as fatal, 429 as not", () => {
     expect(isFatalProviderError({ statusCode: 401 })).toBe(true);
     expect(isFatalProviderError({ statusCode: 402 })).toBe(true);

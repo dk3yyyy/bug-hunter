@@ -16,6 +16,8 @@ export const KNOWN_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set([
   "replace-me-with-a-random-secret-min-16-chars",
   "your-secret-here",
   "secret",
+  // Shipped as the example in docs/QUICKSTART.md.
+  "any-random-string",
 ]);
 
 const MIN_SECRET_CHARS = 16;
@@ -100,7 +102,10 @@ const schema = z.object({
   LLM_MODEL_FAST: z.string().default(""),
   // Hard timeout for a single model call (ms). A hung provider must not hold a
   // queue slot forever.
-  LLM_TIMEOUT_MS: z.coerce.number().int().min(5_000).max(900_000).default(120_000),
+  LLM_TIMEOUT_MS: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(5_000).max(900_000).default(120_000),
+  ),
   // Optional USD-per-1M-token prices for models the built-in table does not know.
   // Without them an unpriced model is costed at a conservative fallback so the
   // monthly cap still works.
@@ -123,13 +128,16 @@ const schema = z.object({
   BOT_HANDLE: z.string().default("bughunter"),
 }).superRefine((v, ctx) => {
   const secretIssue = (name: string, value: string, label: string): void => {
-    if (KNOWN_PLACEHOLDER_SECRETS.has(value.trim().toLowerCase())) {
+    // Trimmed length, matching what the server actually uses as the key/secret:
+    // "a" + 15 spaces is one character, not sixteen.
+    const trimmed = value.trim();
+    if (KNOWN_PLACEHOLDER_SECRETS.has(trimmed.toLowerCase())) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: [name],
         message: `${label} still has a documented placeholder value — set a random secret (min ${MIN_SECRET_CHARS} chars)`,
       });
-    } else if (value.length < MIN_SECRET_CHARS) {
+    } else if (trimmed.length < MIN_SECRET_CHARS) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: [name],
