@@ -17,7 +17,7 @@ function baseEnv(): void {
   process.env.GITHUB_MODE = "app";
   process.env.GITHUB_APP_ID = "12345";
   process.env.GITHUB_APP_SLUG = "bug-hunter-test";
-  process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+  process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
   process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
   process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
   // Deliberately a path that does not exist: inline key must win over the file.

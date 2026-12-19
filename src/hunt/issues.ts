@@ -3,8 +3,16 @@
 // because fetching them needs credentials the app does not own.
 
 export interface IssueRefs {
-  /** GitHub issue/PR numbers referenced with a linking keyword or `owner/repo#n`. */
+  /** Same-repo GitHub issue/PR numbers (`fixes #12`, `refs #12`). */
   github: number[];
+  /**
+   * `owner/repo#n` references. Kept apart because the number belongs to ANOTHER
+   * repo: fetching it from the current repo returned an unrelated issue, and
+   * fetching it from the named repo could pull a private issue (readable by the
+   * server token) into a public report. The server only fetches these when the
+   * named repo IS the current repo; otherwise they are listed as text.
+   */
+  crossRepo: Array<{ repo: string; number: number }>;
   /** Jira/Linear-style keys, e.g. `ENG-123`. */
   keys: string[];
 }
@@ -25,13 +33,21 @@ const NOT_A_KEY =
  */
 export function parseIssueRefs(text: string): IssueRefs {
   const github = new Set<number>();
+  const cross = new Map<string, { repo: string; number: number }>();
   const keys = new Set<string>();
 
-  const linked = /(?:^|[^\w])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?|see)\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)/gi;
-  for (const m of text.matchAll(linked)) github.add(Number(m[1]));
+  const linked = /(?:^|[^\w])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?|see)\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)/gi;
+  for (const m of text.matchAll(linked)) {
+    const n = Number(m[2]);
+    if (m[1]) cross.set(`${m[1].toLowerCase()}#${n}`, { repo: m[1], number: n });
+    else github.add(n);
+  }
 
-  const crossRepo = /\b[\w.-]+\/[\w.-]+#(\d+)\b/g;
-  for (const m of text.matchAll(crossRepo)) github.add(Number(m[1]));
+  const crossRepo = /\b([\w.-]+\/[\w.-]+)#(\d+)\b/g;
+  for (const m of text.matchAll(crossRepo)) {
+    const n = Number(m[2]);
+    cross.set(`${m[1].toLowerCase()}#${n}`, { repo: m[1], number: n });
+  }
 
   const trackerKey = /\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b/g;
   for (const m of text.matchAll(trackerKey)) {
@@ -41,6 +57,7 @@ export function parseIssueRefs(text: string): IssueRefs {
 
   return {
     github: [...github].sort((a, b) => a - b),
+    crossRepo: [...cross.values()],
     keys: [...keys],
   };
 }

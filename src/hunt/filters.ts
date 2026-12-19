@@ -1,4 +1,5 @@
-import type { ChangedFile } from "../types";
+import type { ChangedFile, Hunk } from "../types";
+import { parsePatch } from "../diff/parse";
 
 const LOCKFILES = new Set([
   "package-lock.json",
@@ -14,6 +15,47 @@ const LOCKFILES = new Set([
 const BUILD_DIRS = new Set(["dist", "build", "vendor", "node_modules"]);
 
 const GENERATED_RE = /(auto-?generated|@generated|DO NOT EDIT)/i;
+
+/**
+ * Filenames that toolchains generate. A header comment alone is not trusted for
+ * NEW files: anyone can type "DO NOT EDIT" above malicious code.
+ */
+const GENERATED_NAME_RE =
+  /(\.pb\.(go|cc|h|swift)|_pb2(_grpc)?\.pyi?|\.pb\.(js|ts)|_grpc_pb\.(js|ts|d\.ts)|\.g\.dart|\.freezed\.dart|\.generated\.[a-z]+|\.gen\.[a-z]+|_gen\.go|\.designer\.cs|(^|\/)__generated__\/|(^|\/)generated\/)/i;
+
+/**
+ * True only when the generated marker is pre-existing content at the top of the
+ * file: a context or deleted line inside the file's first five lines. Lines the
+ * PR ADDS never count — otherwise a PR could add "// DO NOT EDIT" above
+ * `eval(userInput)` and get the whole file (and a green status) skipped.
+ */
+function hunksOf(f: ChangedFile): Hunk[] {
+  return f.hunks.length > 0 ? f.hunks : f.patch ? parsePatch(f.patch) : [];
+}
+
+function hasExistingGeneratedHeader(f: ChangedFile): boolean {
+  const first = hunksOf(f)[0];
+  if (!first || (first.newStart > 1 && first.oldStart > 1)) return false;
+  let seen = 0;
+  for (const line of first.lines) {
+    if (line.text.trim().length === 0) continue;
+    const atTop = (line.newLine ?? Infinity) <= 5 || (line.oldLine ?? Infinity) <= 5;
+    if (!atTop) break;
+    seen += 1;
+    if (line.type !== "add" && GENERATED_RE.test(line.text)) return true;
+    if (seen >= 5) break;
+  }
+  return false;
+}
+
+function hasAddedGeneratedHeader(f: ChangedFile): boolean {
+  const first = hunksOf(f)[0];
+  if (!first || first.newStart > 1) return false;
+  return first.lines
+    .filter((l) => l.type === "add" && l.text.trim().length > 0)
+    .slice(0, 5)
+    .some((l) => GENERATED_RE.test(l.text));
+}
 
 /**
  * Priority used to sort eligible files before the 40-file cap:
@@ -53,11 +95,11 @@ function skipReason(f: ChangedFile): string | null {
   if (f.isBinary) return "binary file";
   if (!f.patch) return "no patch (binary/large)";
 
-  const lines = f.patch
-    .split("\n")
-    .filter((l) => l.trim().length > 0)
-    .slice(0, 5);
-  if (lines.some((l) => GENERATED_RE.test(l))) return "generated file";
+  // Generated detection must not be steerable by the PR itself (see above).
+  if (hasExistingGeneratedHeader(f)) return "generated file";
+  if (f.status === "added" && GENERATED_NAME_RE.test(f.filename) && hasAddedGeneratedHeader(f)) {
+    return "generated file";
+  }
 
   return null;
 }

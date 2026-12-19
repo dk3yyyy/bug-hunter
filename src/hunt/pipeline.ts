@@ -1,3 +1,4 @@
+import { MAX_REVIEW_FINDINGS, MAX_SUMMARY_NOTES } from "../types";
 import type {
   ChangedFile,
   ExorcisedFinding,
@@ -15,6 +16,7 @@ import { sanitizeText } from "./sanitize";
 import { emptySeance } from "./summary";
 import { applyVerdict } from "./verify";
 import { scrubSecrets } from "../security";
+import { fillTemplate } from "../prompts";
 
 /** One-line, secret-free rendering of an error for logs. */
 function abbrevError(e: unknown): string {
@@ -22,31 +24,12 @@ function abbrevError(e: unknown): string {
   return scrubSecrets(raw).replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
-/** Replace `{{key}}` placeholders with values from `vars`.
- * Throws when a key is missing or any {{...}} survives — never send
- * unfilled placeholders to the model. */
-export function renderTemplate(template: string, vars: Record<string, string>): string {
-  const missing = new Set<string>();
-  const out = template.replace(/\{\{(\w+)\}\}/g, (m, k: string) => {
-    if (!(k in vars)) {
-      missing.add(k);
-      return m;
-    }
-    return vars[k];
-  });
-  if (missing.size > 0) {
-    throw new Error(`missing template vars: ${[...missing].join(", ")}`);
-  }
-  // Check the TEMPLATE, never the filled output: interpolated data legitimately
-  // contains braces. A PR whose diff includes GitHub Actions (${{ secrets.X }}),
-  // Handlebars, Jinja or Go template syntax must not abort the hunt -- and this
-  // repo's own prompts/*.md are full of {{placeholders}}.
-  const leftover = template.replace(/\{\{\w+\}\}/g, "").match(/\{\{[^}]+\}\}/);
-  if (leftover) {
-    throw new Error(`unfilled placeholder in prompt: ${leftover[0]}`);
-  }
-  return out;
-}
+/**
+ * Replace `{{key}}` placeholders with values from `vars`. Throws when a key is
+ * missing or any {{...}} survives in the template. One implementation lives in
+ * prompts.ts (fillTemplate); this name is kept for existing callers/tests.
+ */
+export const renderTemplate = fillTemplate;
 
 /** Injected LLM calls, so the pipeline itself never touches the network. */
 export interface HuntDeps {
@@ -86,6 +69,8 @@ export interface HuntResult {
   lurking: KeptFinding[];
   /** True when the verifier call failed and candidates were kept unverified (no suggestions). */
   verifierFailed: boolean;
+  /** Kept findings the verifier silently skipped (call succeeded, no verdict for them). */
+  unverifiedCount?: number;
   exorcised: ExorcisedFinding[];
   skipped: { path: string; reason: string }[];
   summary: SeanceOutputT;
@@ -143,8 +128,8 @@ export async function runHunt(input: HuntInput, deps: HuntDeps): Promise<HuntRes
   const { kept: keptFiles, skipped } = filterFiles(input.files);
 
   // 3. Review pass (throws propagate to the caller/server).
-  // The review schema caps findings at 40: never instruct more than that.
-  const maxFindings = Math.min(input.maxFindings, 40);
+  // Never instruct more than the pipeline will keep.
+  const maxFindings = Math.min(input.maxFindings, MAX_REVIEW_FINDINGS);
   const baseVars: Record<string, string> = {
     max_findings: String(maxFindings),
     repo_rules: input.repoRules,
@@ -161,8 +146,9 @@ export async function runHunt(input: HuntInput, deps: HuntDeps): Promise<HuntRes
   const reviewUser = renderTemplate(input.prompts.user, baseVars);
   const review: ReviewOutputT = await deps.review({ system: reviewSystem, user: reviewUser });
 
-  // 4. Assign ids; skip verification when there is nothing to verify.
-  const candidates = withIds(review.findings);
+  // 4. Assign ids; skip verification when there is nothing to verify. Over-long
+  // outputs are trimmed here rather than rejected by the schema.
+  const candidates = withIds(review.findings.slice(0, MAX_REVIEW_FINDINGS));
 
   let kept: KeptFinding[] = [];
   let exorcised: ExorcisedFinding[] = [];
@@ -268,7 +254,7 @@ export async function runHunt(input: HuntInput, deps: HuntDeps): Promise<HuntRes
   const haunting = computeHaunting(counts, possessionAttempt);
 
   // 9. Séance summary (degrade to a safe default on failure).
-  const notes = [...review.notes_for_summary];
+  const notes = review.notes_for_summary.slice(0, MAX_SUMMARY_NOTES);
   let summary: SeanceOutputT;
   try {
     const seancePrompt = renderTemplate(input.prompts.seance, {
@@ -297,6 +283,7 @@ export async function runHunt(input: HuntInput, deps: HuntDeps): Promise<HuntRes
     kept,
     lurking,
     verifierFailed,
+    unverifiedCount: verifierFailed ? 0 : kept.filter((k) => k.unverified).length,
     exorcised,
     skipped,
     summary,

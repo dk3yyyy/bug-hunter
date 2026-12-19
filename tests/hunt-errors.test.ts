@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 process.env.PORT = "3999";
 process.env.GITHUB_MODE = "pat";
 process.env.GITHUB_TOKEN = "test-token";
-process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
 process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
 process.env.LLM_PROVIDER = "google";
@@ -45,6 +45,22 @@ describe("huntErrorDetail", () => {
   it("explains an auth failure", () => {
     const d = detail(err("Bad credentials", "HttpError"));
     expect(d.hint).toMatch(/GITHUB_TOKEN/);
+  });
+
+  it("blames the model key, not GITHUB_TOKEN, for a provider 401", () => {
+    const providerErr = Object.assign(new Error("Invalid API key provided"), {
+      name: "AI_APICallError",
+      statusCode: 401,
+      url: "https://api.anthropic.com/v1/messages",
+    });
+    const d = detail(providerErr);
+    expect(d.hint).toMatch(/LLM_API_KEY/);
+    expect(d.hint).not.toMatch(/GITHUB_TOKEN/);
+  });
+
+  it("explains a model timeout", () => {
+    const e = err("generateStructured (review): model call timed out after 120s", "LlmTimeoutError");
+    expect(detail(e).hint).toMatch(/LLM_TIMEOUT_MS/);
   });
 
   it("explains a rate limit", () => {

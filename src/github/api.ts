@@ -1,7 +1,7 @@
 // GitHub REST calls used by the hunt.
 import type { Octokit } from "@octokit/rest";
 import { parsePatch } from "../diff/parse";
-import { findingMarkerRegex, seanceMarker } from "../render/theme";
+import { findingMarkerRegex, REPLY_MARKER, seanceMarker } from "../render/theme";
 import type { ChangedFile } from "../types";
 
 export interface PrInfo {
@@ -28,6 +28,31 @@ export async function getPr(
     headSha: data.head?.sha ?? "",
     baseRef: data.base?.ref ?? "",
   };
+}
+
+/**
+ * The login this client posts as, so "is this comment ours?" is decided by author
+ * rather than by marker text anyone can type. Installation tokens cannot call
+ * GET /user, so App mode passes its bot login (`<slug>[bot]`) explicitly.
+ * Returns null when it cannot be determined; callers then fall back to markers.
+ */
+export async function authenticatedLogin(
+  octokit: Octokit,
+  appBotLogin?: string,
+): Promise<string | null> {
+  if (appBotLogin) return appBotLogin.toLowerCase();
+  try {
+    const { data } = await octokit.rest.users.getAuthenticated();
+    return typeof data.login === "string" ? data.login.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Case-insensitive author check; `botLogin` null/undefined = no author filter. */
+function isAuthoredBy(user: { login?: string | null } | null | undefined, botLogin?: string | null): boolean {
+  if (!botLogin) return true;
+  return typeof user?.login === "string" && user.login.toLowerCase() === botLogin.toLowerCase();
 }
 
 /** List changed files and parse each patch into hunks. */
@@ -95,13 +120,18 @@ export async function getFileContent(
   }
 }
 
-/** Find the persistent Séance Report comment (by marker) and update it, or create one. */
+/**
+ * Find the persistent Séance Report comment (by marker AND, when known, by the
+ * bot's own login) and update it, or create one. Matching on the marker alone
+ * let anyone who pasted the marker into a comment get that comment rewritten.
+ */
 export async function upsertSeance(
   octokit: Octokit,
   owner: string,
   repo: string,
   pr: number,
   body: string,
+  botLogin?: string | null,
 ): Promise<number> {
   const marker = seanceMarker();
   const markedBody = body.includes(marker) ? body : `${marker}\n\n${body}`;
@@ -114,7 +144,9 @@ export async function upsertSeance(
     per_page: 100,
   });
   for await (const page of iterator) {
-    const found = page.data.find((c) => typeof c.body === "string" && c.body.includes(marker));
+    const found = page.data.find(
+      (c) => typeof c.body === "string" && c.body.includes(marker) && isAuthoredBy(c.user, botLogin),
+    );
     if (found) {
       existingId = found.id;
       break;
@@ -203,8 +235,9 @@ export async function listExistingFingerprints(
   owner: string,
   repo: string,
   pr: number,
+  botLogin?: string | null,
 ): Promise<Set<string>> {
-  return (await listExistingInline(octokit, owner, repo, pr)).fingerprints;
+  return (await listExistingInline(octokit, owner, repo, pr, botLogin)).fingerprints;
 }
 
 export interface ExistingInline {
@@ -224,6 +257,9 @@ export async function listExistingInline(
   owner: string,
   repo: string,
   pr: number,
+  /** Only comments by this login count as ours (a PR author could otherwise
+   * pre-place fake markers to suppress findings). Null = markers only. */
+  botLogin?: string | null,
 ): Promise<ExistingInline> {
   const fingerprints = new Set<string>();
   const positions = new Map<string, number[]>();
@@ -236,7 +272,7 @@ export async function listExistingInline(
   for await (const page of iterator) {
     for (const c of page.data) {
       if (typeof c.body !== "string") continue;
-      const ours = c.body.includes("bughunter:f=");
+      const ours = c.body.includes("bughunter:f=") && isAuthoredBy(c.user, botLogin);
       if (!ours) continue;
       for (const m of c.body.matchAll(FINDING_MARKER)) fingerprints.add(m[1]);
       // Only comments still attached to the current diff can block a line.
@@ -261,6 +297,14 @@ export function hasNearbyComment(
   return lines.some((l) => Math.abs(l - line) <= 1);
 }
 
+/**
+ * Events a connected repo must deliver:
+ *  - pull_request: drives hunts
+ *  - issue_comment: @bot hunt/seance/spellbook and learnings in PR comments
+ *  - pull_request_review_comment: learnings replied on an inline finding
+ */
+export const WEBHOOK_EVENTS = ["pull_request", "issue_comment", "pull_request_review_comment"] as const;
+
 /** Create a repo webhook pointing at this server (Option B auto-connect). */
 export async function createRepoWebhook(
   octokit: Octokit,
@@ -275,8 +319,7 @@ export async function createRepoWebhook(
     name: "web",
     active: true,
     config: { url, content_type: "json", secret },
-    // pull_request drives hunts; issue_comment drives @bot hunt/seance/spellbook.
-    events: ["pull_request", "issue_comment"],
+    events: [...WEBHOOK_EVENTS],
   });
   return data.id;
 }
@@ -294,7 +337,7 @@ export async function ensureRepoWebhook(
   repo: string,
   url: string,
   secret: string,
-): Promise<{ id: number; created: boolean }> {
+): Promise<{ id: number; created: boolean; updated?: boolean }> {
   const { data: hooks } = await octokit.rest.repos.listWebhooks({
     owner,
     repo,
@@ -304,7 +347,23 @@ export async function ensureRepoWebhook(
     const config = h.config as unknown as { url?: unknown };
     return typeof config.url === "string" && config.url === url;
   });
-  if (existing) return { id: existing.id, created: false };
+  if (existing) {
+    // Hooks created by older versions miss pull_request_review_comment (so
+    // inline-reply learnings never arrived), may have been disabled, or carry a
+    // rotated secret (GitHub never returns it, so it can't be compared). Always
+    // bring the hook up to date instead of reporting "already there".
+    const events = Array.isArray(existing.events) ? existing.events : [];
+    const missing = WEBHOOK_EVENTS.filter((e) => !events.includes(e));
+    await octokit.rest.repos.updateWebhook({
+      owner,
+      repo,
+      hook_id: existing.id,
+      active: true,
+      ...(missing.length > 0 ? { add_events: [...missing] } : {}),
+      config: { url, content_type: "json", secret },
+    });
+    return { id: existing.id, created: false, updated: true };
+  }
   return { id: await createRepoWebhook(octokit, owner, repo, url, secret), created: true };
 }
 
@@ -328,7 +387,12 @@ export async function addReaction(
   }
 }
 
-/** Post a top-level PR comment (command replies). */
+/** Append the hidden reply marker once, so the bot never answers itself. */
+export function markReply(body: string): string {
+  return body.includes(REPLY_MARKER) ? body : `${body}\n\n${REPLY_MARKER}`;
+}
+
+/** Post a top-level PR comment (command replies). Always carries REPLY_MARKER. */
 export async function replyComment(
   octokit: Octokit,
   owner: string,
@@ -340,7 +404,7 @@ export async function replyComment(
     owner,
     repo,
     issue_number: pr,
-    body,
+    body: markReply(body),
   });
   return data.id;
 }
@@ -360,7 +424,7 @@ export async function replyToReviewComment(
       repo,
       pull_number: pr,
       comment_id: commentId,
-      body,
+      body: markReply(body),
     }),
   );
   return data.id;

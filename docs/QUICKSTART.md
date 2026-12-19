@@ -148,7 +148,8 @@ Create a channel at <https://smee.io>, then either:
   - **Payload URL:** your smee channel URL
   - **Content type:** `application/json`
   - **Secret:** the same value as `GITHUB_WEBHOOK_SECRET`
-  - **Events:** Pull requests (add Issue comments for `@bughunter` commands)
+  - **Events:** Pull requests, Issue comments (for `@bughunter` commands) and Pull
+    request review comments (for `@bughunter wrong:` replies on inline findings)
 
 With a webhook in place, opening or reopening a PR starts a hunt automatically.
 

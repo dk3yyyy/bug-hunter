@@ -7,7 +7,7 @@ import { sealSession, SESSION_TTL_MS } from "../src/session";
 process.env.PORT = "3999";
 process.env.GITHUB_MODE = "pat";
 process.env.GITHUB_TOKEN = "test-token";
-process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
 process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 process.env.SESSION_SECRET = "session-secret-for-tests";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
@@ -15,6 +15,8 @@ process.env.LLM_PROVIDER = "google";
 process.env.PUBLIC_URL = "https://oauth.example.com";
 process.env.GITHUB_OAUTH_CLIENT_ID = "Iv1.testclient";
 process.env.GITHUB_OAUTH_CLIENT_SECRET = "test-client-secret";
+// Sign-in fails closed now: only listed accounts get a working session.
+process.env.ALLOWED_GITHUB_LOGINS = "dk3yyyy,octocat";
 
 type HonoApp = {
   request: (input: string | URL, init?: RequestInit) => Response | Promise<Response>;
@@ -160,5 +162,12 @@ describe("GET /connect", () => {
     const res = await app.request("/connect?login=state");
     const html = await res.text();
     expect(html).toMatch(/expired|did not match/i);
+  });
+});
+
+describe("allowlist is enforced on every request", () => {
+  it("ignores a valid cookie for a login that is not (or no longer) allowed", async () => {
+    const res = await app.request("/api/me", { headers: { cookie: sessionCookie("mallory") } });
+    expect(res.status).toBe(401);
   });
 });

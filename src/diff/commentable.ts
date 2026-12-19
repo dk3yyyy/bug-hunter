@@ -44,37 +44,68 @@ export function resolvePosition(
   const start = finding.start_line;
   const end = finding.end_line >= start ? finding.end_line : start;
 
-  // ANCHORED: both endpoints are commentable lines in the same hunk.
+  // The first non-empty line of the evidence quote is what must appear on the
+  // anchored line(s). Models are often a few lines off while still landing on
+  // SOME commentable line, so a commentable start alone is not proof.
+  const quote = firstQuoteLine(finding.evidence_quote);
+  const textAt = new Map<number, string>();
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type !== "del" && line.newLine !== undefined) textAt.set(line.newLine, line.text);
+    }
+  }
+  const quoteWithin = (from: number, to: number): boolean => {
+    if (!quote) return true; // nothing to check against: trust the lines
+    for (let n = from; n <= to; n++) {
+      if ((textAt.get(n) ?? "").trim().includes(quote)) return true;
+    }
+    return false;
+  };
+
+  // Unique add/ctx line within ±SNAP_WINDOW of start whose text holds the quote.
+  const snap = (): number | null => {
+    if (!quote) return null;
+    const candidates = new Set<number>();
+    for (const [n, text] of textAt) {
+      if (Math.abs(n - start) <= SNAP_WINDOW && text.trim().includes(quote)) candidates.add(n);
+    }
+    return candidates.size === 1 ? [...candidates][0] : null;
+  };
+
   const startHunk = byLine.get(start);
   const endHunk = byLine.get(end);
-  if (startHunk !== undefined && endHunk !== undefined && startHunk === endHunk) {
+
+  // ANCHORED: both endpoints commentable in the same hunk, and the quote is there.
+  if (startHunk !== undefined && endHunk !== undefined && startHunk === endHunk && quoteWithin(start, end)) {
     return { file: finding.file, start_line: start, end_line: end };
   }
 
-  // START-ANCHORED: start is commentable but end is not (deleted line, other
-  // hunk). Prefer a single-line anchor at the valid start over snapping away.
-  if (startHunk !== undefined) {
+  // START-ANCHORED: start is commentable and holds the quote, end is not usable.
+  if (startHunk !== undefined && quoteWithin(start, start)) {
     return { file: finding.file, start_line: start, end_line: start };
   }
 
-  // SNAP: search add/ctx lines within ±3 of start_line whose text contains the
-  // trimmed evidence quote, across any hunk of the file.
-  const quote = finding.evidence_quote?.trim();
-  if (!quote) return null;
+  // SNAP: the quote sits on a nearby line instead — move the comment there.
+  const snapped = snap();
+  if (snapped !== null) return { file: finding.file, start_line: snapped, end_line: snapped };
 
-  const candidates = new Set<number>();
-  for (const hunk of file.hunks) {
-    for (const line of hunk.lines) {
-      if (line.type === "del" || line.newLine === undefined) continue;
-      if (Math.abs(line.newLine - start) <= SNAP_WINDOW && line.text.trim().includes(quote)) {
-        candidates.add(line.newLine);
-      }
-    }
+  // The quote is nowhere near; keep the old behaviour of trusting a commentable
+  // start rather than demoting a real finding (quotes are sometimes paraphrased).
+  if (startHunk !== undefined && endHunk !== undefined && startHunk === endHunk) {
+    return { file: finding.file, start_line: start, end_line: end };
   }
-
-  if (candidates.size === 1) {
-    const n = [...candidates][0];
-    return { file: finding.file, start_line: n, end_line: n };
+  if (startHunk !== undefined) {
+    return { file: finding.file, start_line: start, end_line: start };
   }
   return null;
+}
+
+/** First non-empty, trimmed line of an evidence quote ("" when none). */
+function firstQuoteLine(quote?: string): string {
+  if (!quote) return "";
+  for (const line of quote.split("\n")) {
+    const t = line.trim();
+    if (t) return t;
+  }
+  return "";
 }

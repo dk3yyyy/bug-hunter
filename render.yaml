@@ -60,6 +60,15 @@ services:
         sync: false
       - key: SESSION_SECRET
         generateValue: true
+      # Who may sign in (comma-separated logins). Sign-in is closed until set.
+      - key: ALLOWED_GITHUB_LOGINS
+        sync: false
+      # Org repos your GITHUB_TOKEN may hunt without a connected user (owner/*).
+      - key: OPERATOR_REPOS
+        sync: false
+      # Month-to-date model spend cap (USD). Raise it, or 0 for unlimited.
+      - key: MONTHLY_COST_CAP_USD
+        value: 20
 
 databases:
   # Postgres for hunt history. Render creates it and injects DATABASE_URL above.

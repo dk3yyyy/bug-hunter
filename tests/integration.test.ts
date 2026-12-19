@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 // env.ts validates + exits at import time, so set env BEFORE importing the app.
 process.env.PORT = "3999";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
-process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
 process.env.GITHUB_TOKEN = "test-token";
 process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 process.env.LANDING_REPO_URL = "https://github.com/dk3yyyy/bug-hunter";
@@ -117,7 +117,9 @@ describe("server (in-process)", () => {
 
   it("gives each page a title and description", async () => {
     const connect = await (await app.request("/connect")).text();
-    const dashboard = await (await app.request("/dashboard")).text();
+    const dashboard = await (
+      await app.request("/dashboard", { headers: { "X-BugHunter-Secret": "this-is-a-long-secret-123" } })
+    ).text();
     expect(connect).toContain("<title>Bug Hunter — Connect a repo</title>");
     expect(connect).toContain('name="description"');
     expect(dashboard).toContain("<title>Bug Hunter — Dashboard</title>");
@@ -174,8 +176,45 @@ describe("server (in-process)", () => {
     expect(((await res.json()) as { error: string }).error).toContain("localhost");
   });
 
-  it("serves the dashboard", async () => {
+  it("keeps the dashboard private without credentials", async () => {
     const res = await app.request("/dashboard");
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(401);
+    // Secret-only deployments: the browser gets a Basic prompt.
+    expect(res.headers.get("www-authenticate")).toContain("Basic");
+    const html = await res.text();
+    expect(html).toContain("Sign in");
+    expect(html).not.toContain("Recent hunts");
+  });
+
+  it("serves the dashboard with the shared secret (header or Basic auth)", async () => {
+    const viaHeader = await app.request("/dashboard", {
+      headers: { "X-BugHunter-Secret": "this-is-a-long-secret-123" },
+    });
+    expect(viaHeader.status).toBe(200);
+    const basic = Buffer.from("anyone:this-is-a-long-secret-123").toString("base64");
+    const viaBasic = await app.request("/dashboard", { headers: { authorization: `Basic ${basic}` } });
+    expect(viaBasic.status).toBe(200);
+    const wrong = Buffer.from("anyone:nope").toString("base64");
+    expect((await app.request("/dashboard", { headers: { authorization: `Basic ${wrong}` } })).status).toBe(401);
+  });
+
+  it("does not list connected repos on /summoned to anonymous visitors", async () => {
+    const html = await (await app.request("/summoned?installation_id=42")).text();
+    expect(html).toContain("42");
+    expect(html).toContain("Sign in to see which repositories are connected");
+  });
+
+  it("buckets unknown analytics paths instead of storing them", async () => {
+    const secret = "this-is-a-long-secret-123";
+    await app.request("/api/analytics/collect", {
+      method: "POST",
+      headers: { "user-agent": "Mozilla/5.0 (X11) Firefox/140" },
+      body: JSON.stringify({ path: "/spam-" + "x".repeat(50) }),
+    });
+    const summary = (await (
+      await app.request("/api/analytics/summary", { headers: { "X-BugHunter-Secret": secret } })
+    ).json()) as { top: Array<{ path: string }> };
+    expect(summary.top.some((t) => t.path.startsWith("/spam-"))).toBe(false);
+    expect(summary.top.some((t) => t.path === "/other")).toBe(true);
   });
 });

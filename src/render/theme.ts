@@ -98,6 +98,12 @@ export function seanceMarker(): string {
   return voice().seance.marker;
 }
 export const SEANCE_MARKER = "<!-- bughunter:seance -->";
+/**
+ * Hidden marker on every command reply. In PAT mode the bot posts as a normal user,
+ * so sender.type is "User" and only this marker lets isSelfEvent recognise its own
+ * replies (without it, the spellbook reply re-triggered the spellbook forever).
+ */
+export const REPLY_MARKER = "<!-- bughunter:reply -->";
 export const FINDING_MARKER_PREFIX = "<!-- bughunter:f=";
 
 /** Regex matching inline finding markers; single source with FINDING_MARKER_PREFIX. */

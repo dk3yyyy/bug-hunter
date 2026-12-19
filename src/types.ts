@@ -71,10 +71,17 @@ export const Finding = z.object({
 });
 export type FindingT = z.infer<typeof Finding>;
 
+/**
+ * No `.max()` here on purpose: a model that returns 41 findings is being thorough,
+ * not wrong, and a hard schema limit turned that into a failed hunt. The pipeline
+ * trims to MAX_REVIEW_FINDINGS / MAX_SUMMARY_NOTES instead.
+ */
 export const ReviewOutput = z.object({
-  findings: z.array(Finding).max(40),
-  notes_for_summary: z.array(z.string()).max(10),
+  findings: z.array(Finding),
+  notes_for_summary: z.array(z.string()),
 });
+export const MAX_REVIEW_FINDINGS = 40;
+export const MAX_SUMMARY_NOTES = 10;
 export type ReviewOutputT = z.infer<typeof ReviewOutput>;
 
 // ---------------------------------------------------------------------------
@@ -164,6 +171,8 @@ export interface KeptFinding {
   fix_ok: boolean;
   /** Anchored position for inline comments; null when it must live in the report only. */
   position: ResolvedPosition | null;
+  /** True when the verifier returned no verdict for this finding. */
+  unverified?: boolean;
 }
 
 export interface ExorcisedFinding {
@@ -197,8 +206,15 @@ export interface HuntRecord {
   finishedAt: string;
   /** Token usage across the review/verify/seance passes, when known. */
   usage?: { inputTokens: number; outputTokens: number };
-  /** Estimated USD cost; null when the model has no known price. */
+  /**
+   * USD cost charged against the monthly cap. Unpriced models are costed at a
+   * conservative fallback (costEstimated: true) so the cap still works.
+   */
   costUsd?: number | null;
+  /** True when costUsd used the fallback price, not a known/configured one. */
+  costEstimated?: boolean;
   /** The model that produced this hunt (review model). */
   model?: string;
+  /** GitHub login that asked for this hunt via the API/UI (scopes /api/hunts). */
+  requestedBy?: string;
 }

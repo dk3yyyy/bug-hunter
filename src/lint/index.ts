@@ -76,6 +76,16 @@ const SEMGREP_BASE_ARGS = ["--json", "--quiet", "--config", "p/default", "--erro
 
 const ESLINT_BASE_ARGS = ["--format", "json", "--no-error-on-unmatched-pattern"] as const;
 
+/**
+ * File paths come from the diff, i.e. from whoever wrote the PR. Without an
+ * end-of-options marker a file named `--output=/etc/x` or `--config=evil.js`
+ * becomes a flag. `--` ends option parsing, and a leading `./` covers any tool
+ * that ignores `--`.
+ */
+export function pathArgs(paths: readonly string[]): string[] {
+  return ["--", ...paths.map((p) => (p.startsWith("-") ? `./${p}` : p))];
+}
+
 const SEVERITY_RANK: Record<LintSeverity, number> = {
   critical: 0,
   high: 1,
@@ -232,7 +242,7 @@ export async function runLinters(files: ChangedInput[], opts: RunOpts = {}): Pro
     try {
       const { stdout, exitCode } = exec(
         "semgrep",
-        [...SEMGREP_BASE_ARGS, ...paths],
+        [...SEMGREP_BASE_ARGS, ...pathArgs(paths)],
         { cwd, timeoutMs },
       );
       const parsed = tryParseJson(stdout);
@@ -282,7 +292,7 @@ export async function runLinters(files: ChangedInput[], opts: RunOpts = {}): Pro
     try {
       const { stdout, exitCode } = exec(
         "eslint",
-        [...ESLINT_BASE_ARGS, ...paths],
+        [...ESLINT_BASE_ARGS, ...pathArgs(paths)],
         { cwd, timeoutMs },
       );
       const parsed = tryParseJson(stdout);

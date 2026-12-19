@@ -164,7 +164,8 @@ Set `GITHUB_MODE=app` plus `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, and either
 connected-repo list in sync.
 
 The App needs **Pull requests**, **Issues**, and **Commit statuses** read & write,
-**Contents** read, the **Pull request**, **Issue comment**, and **Installation**
+**Contents** read, the **Pull request**, **Issue comment**, **Pull request review
+comment** (for `@bughunter wrong:` replies on inline findings) and **Installation**
 events, and a Setup URL of `<public-url>/summoned`.
 
 ### Optional: "Connect with GitHub" login
@@ -176,11 +177,21 @@ Register a GitHub **OAuth App** instead:
 - **Authorization callback URL:** `https://your-instance/auth/github/callback`
 
 Then set `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, and
-`SESSION_SECRET`. The secret field collapses under **Advanced** and a **Connect
-with GitHub** button appears. OAuth sessions use the signed-in user's token, so
-GitHub enforces exactly the repos and webhooks that user may touch. Set
-`ALLOWED_GITHUB_LOGINS=you,teammate` on any public instance to restrict who may
-sign in.
+`SESSION_SECRET` (required whenever login is enabled). The secret field collapses
+under **Advanced** and a **Connect with GitHub** button appears. OAuth sessions use
+the signed-in user's token, so GitHub enforces exactly the repos and webhooks that
+user may touch.
+
+Sign-in is **closed by default**: only logins in `ALLOWED_GITHUB_LOGINS=you,teammate`
+can sign in, and the list is re-checked on every request. To run an open instance
+where any GitHub account may connect its repos (and spend your model key), set
+`ALLOW_ANY_GITHUB_LOGIN=true` — and set `MONTHLY_COST_CAP_USD`. Accounts that get in
+that way only see hunts and learnings for repos their own token can access.
+
+Hunts for a connected repo run as the user who connected it. A repo with no
+(or an expired) connection is only hunted with the server token if it belongs to
+the `GITHUB_TOKEN` account or matches `OPERATOR_REPOS` (`owner/name` or `owner/*`);
+anything else is skipped, so the operator's account never reviews strangers' PRs.
 
 The shared secret keeps working for scripts and n8n. If OAuth is not configured,
 the login button is hidden and the form behaves as before.
@@ -280,26 +291,28 @@ Bug Hunter stores the correction per repo and applies it to future reviews.
 | GET | `/logout` | none | clear session |
 | GET | `/api/me` | session | current user (JSON) |
 | GET | `/summon` | none | redirect to the App install page (App mode) or `/connect` |
-| GET | `/summoned` | none | post-install page (App mode) |
-| GET | `/dashboard` | none | recent hunts from the hunt store |
+| GET | `/summoned` | none (repo list: operator only) | post-install page (App mode) |
+| GET | `/dashboard` | session or shared secret (header or HTTP Basic password) unless `PUBLIC_DASHBOARD=true` | recent hunts from the hunt store |
 | GET | `/health` | none | liveness: `{ ok, queued, repos }` |
 | POST | `/webhooks/github` | webhook signature | GitHub PR, comment, and installation events |
 | POST | `/api/hunt` | session or `X-BugHunter-Secret` | run a hunt: `{ pr_url }` or `{ owner, repo, pr }`; add `"async": true` for `202` + hunt id |
 | POST | `/api/connect` | session or `X-BugHunter-Secret` | create/reuse a repo webhook |
-| GET | `/api/hunts` | session or `X-BugHunter-Secret` | recent hunts (JSON) |
-| GET | `/api/hunts/:id` | session or `X-BugHunter-Secret` | one hunt (JSON) |
-| GET | `/api/learnings?repo=owner/repo` | session or `X-BugHunter-Secret` | reviewer corrections for a repo |
-| DELETE | `/api/learnings/:id?repo=owner/repo` | session or `X-BugHunter-Secret` | remove one learning |
+| GET | `/api/hunts` | session or `X-BugHunter-Secret` | recent hunts (JSON); non-operators only see repos they can access |
+| GET | `/api/hunts/:id` | session or `X-BugHunter-Secret` | one hunt (JSON); `202` while an async hunt runs, `500` with the cause if it failed |
+| GET | `/api/learnings?repo=owner/repo` | session (read access) or `X-BugHunter-Secret` | reviewer corrections for a repo |
+| DELETE | `/api/learnings/:id?repo=owner/repo` | session (write access) or `X-BugHunter-Secret` | remove one learning |
 | POST | `/api/analytics/collect` | none | cookie-less page-view beacon (`{ path }`), bot-filtered |
-| GET | `/api/analytics/summary?days=7` | session or `X-BugHunter-Secret` | page-view totals and top paths |
+| GET | `/api/analytics/summary?days=7` | operator (allowlisted session or `X-BugHunter-Secret`) | page-view totals and top paths |
 | GET | `/privacy` | none | privacy policy |
 | GET | `/robots.txt`, `/sitemap.xml` | none | crawler metadata |
 
 With `"async": true`, `POST /api/hunt` returns `202` and
-`{ id, status: "running", repo, prNumber }`. Poll `GET /api/hunts/:id` until the
-record exists. The `/connect` page uses this path so a two-minute hunt does not
-hit a proxy timeout. Without `async`, the request waits and returns the finished
-record.
+`{ id, status: "running", repo, prNumber }`. Poll `GET /api/hunts/:id`: it answers
+`202 { status: "running" }` while the hunt runs, the record when it finishes, and
+`500 { status: "failed", error, code, hint }` if it failed. A closed/draft PR or one
+already being hunted is refused up front (`404`/`409`) instead of returning `202`.
+The `/connect` page uses this path so a two-minute hunt does not hit a proxy
+timeout. Without `async`, the request waits and returns the finished record.
 
 ## Honest limitations
 

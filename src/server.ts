@@ -6,7 +6,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { Octokit } from "@octokit/rest";
 import { Webhooks } from "@octokit/webhooks";
 import PQueue from "p-queue";
-import { env } from "./env";
+import { bootWarnings, env, envFlag } from "./env";
 import {
   buildAuthorizeUrl,
   exchangeCode,
@@ -17,7 +17,7 @@ import {
 import { openSession, sealSession, SESSION_TTL_MS, type Session } from "./session";
 import { recallRepoConnection, rememberRepoConnection, repoConnectionCount } from "./tenancy";
 import { getOctokit } from "./github/client";
-import { createHuntStore } from "./store";
+import { store } from "./store";
 import { installUrl, addRepo, removeRepo, listRepos, connectUrlFor, installationIdForRepo } from "./github/app";
 import { webhookUrlFor } from "./connect";
 import * as api from "./github/api";
@@ -45,12 +45,21 @@ import { annotateDiff } from "./diff/annotate";
 import { renderSeance, escapeHtml } from "./render/seance";
 import { renderInline, renderReviewBody } from "./render/inline";
 import { errorStatus, hauntingToStatus, nothingToHuntStatus, pendingStatus } from "./render/status";
-import { renderLanding, renderDashboard, renderSummoned, renderConnect, renderNotFound, renderPrivacy } from "./render/pages";
+import {
+  renderLanding,
+  renderDashboard,
+  renderSummoned,
+  renderConnect,
+  renderNotFound,
+  renderPrivacy,
+  renderSignIn,
+} from "./render/pages";
 import { readFileSync as readAsset } from "node:fs";
 import { scrubSecrets } from "./security";
 import { notifyHunt, type HuntNotifyPayload } from "./n8n";
 import { getModel, resolveModelConfig } from "./llm/models";
-import { costOf, capMessage, overCap, type TokenUsage } from "./cost";
+import { costForCap, capMessage, overCap, type TokenUsage } from "./cost";
+import { sanitizeText } from "./hunt/sanitize";
 import { providerDisplayName } from "./llm/config";
 import { generateStructured } from "./llm/structured";
 import { loadAllPrompts } from "./prompts";
@@ -65,6 +74,15 @@ const app = new Hono();
 export { app };
 const webhooks = new Webhooks({ secret: env.GITHUB_WEBHOOK_SECRET });
 const queue = new PQueue({ concurrency: 2 });
+// Comment commands (replies, reactions, learnings) run here, off the webhook
+// request, so GitHub's 10-second delivery timeout is never at risk and a slow
+// hunt queue never delays a reply.
+const commentQueue = new PQueue({ concurrency: 4 });
+
+/** Test helper: wait until every queued hunt and comment job has finished. */
+export async function drainQueuesForTests(): Promise<void> {
+  await Promise.all([queue.onIdle(), commentQueue.onIdle()]);
+}
 
 const seenDeliveries = new BoundedSet(5000);
 const rateLimiter = new HuntRateLimiter(10, 60 * 60 * 1000); // max 10 hunts per PR per hour
@@ -99,7 +117,8 @@ function rememberDelivery(id: string): boolean {
 const commandCooldown = new Map<string, number>();
 const COMMAND_COOLDOWN_MS = 5 * 60_000;
 
-const hunts = createHuntStore(env.DATABASE_URL);
+// The same process-wide store tenancy/app.ts use: one Postgres pool, not two.
+const hunts = store();
 
 function logFailure(repo: string, pr: number, err: unknown): void {
   const name = err instanceof Error ? err.name : "UnknownError";
@@ -115,13 +134,26 @@ function logFailure(repo: string, pr: number, err: unknown): void {
   console.error("hunt failed", { repo, pr, error: name + detail });
 }
 
-function authSecret(c: { req: { header: (n: string) => string | undefined } }): boolean {
-  const given = c.req.header("x-bughunter-secret") ?? "";
+/** Constant-time compare on hashes so secret length isn't leaked by timing. */
+function secretMatches(given: string): boolean {
   if (given.length === 0) return false;
-  // Constant-time compare on hashes so secret length isn't leaked by timing.
   const a = createHash("sha256").update(given).digest();
   const b = createHash("sha256").update(env.N8N_SHARED_SECRET).digest();
   return timingSafeEqual(a, b);
+}
+
+/**
+ * The shared secret, from the X-BugHunter-Secret header or HTTP Basic auth (the
+ * password; any user name). Basic auth lets a browser open /dashboard on a
+ * secret-only deployment without exposing the secret in a URL.
+ */
+function authSecret(c: { req: { header: (n: string) => string | undefined } }): boolean {
+  if (secretMatches(c.req.header("x-bughunter-secret") ?? "")) return true;
+  const basic = /^Basic\s+(.+)$/i.exec(c.req.header("authorization") ?? "");
+  if (!basic) return false;
+  const decoded = Buffer.from(basic[1], "base64").toString("utf8");
+  const colon = decoded.indexOf(":");
+  return colon >= 0 && secretMatches(decoded.slice(colon + 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -159,20 +191,132 @@ function cookieOptions(): { httpOnly: true; path: string; sameSite: "Lax"; secur
   return { httpOnly: true, path: "/", sameSite: "Lax", secure: redirectUriFor().startsWith("https://") };
 }
 
-/** The signed-in user, or null. Treats every malformed cookie as logged out. */
+/**
+ * The signed-in user, or null. Treats every malformed cookie as logged out, and
+ * re-checks the allowlist on EVERY request: removing someone from
+ * ALLOWED_GITHUB_LOGINS used to leave their 30-day cookie working.
+ */
 export function currentSession(c: Context): Session | null {
   const raw = getCookie(c, SESSION_COOKIE);
   if (!raw) return null;
-  return openSession(raw, sessionKey());
+  const session = openSession(raw, sessionKey());
+  if (!session || !loginAllowed(session.login)) return null;
+  return session;
 }
 
-/** The allowlist, lowercased. Empty = no restriction beyond GitHub's own checks. */
+/** The allowlist, lowercased. */
 function allowedLogins(): Set<string> {
   return new Set(
     env.ALLOWED_GITHUB_LOGINS.split(",")
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
+}
+
+/**
+ * Who may sign in. Fails closed: an empty allowlist admits nobody unless the
+ * operator explicitly opts in with ALLOW_ANY_GITHUB_LOGIN=true (an open instance
+ * lets any GitHub account spend this server's model key).
+ */
+export function loginAllowed(login: string): boolean {
+  const allow = allowedLogins();
+  if (allow.size > 0) return allow.has(login.toLowerCase());
+  return envFlag(env.ALLOW_ANY_GITHUB_LOGIN);
+}
+
+/**
+ * Operators see everything (all repos, spend, traffic): the shared secret, or a
+ * signed-in login that is explicitly on the allowlist. Anyone else who signed in
+ * (ALLOW_ANY_GITHUB_LOGIN) only sees repos their own GitHub token can access.
+ */
+export function isOperator(c: Context): boolean {
+  if (authSecret(c)) return true;
+  const session = currentSession(c);
+  return Boolean(session && allowedLogins().has(session.login.toLowerCase()));
+}
+
+// --- Per-repo permission for signed-in, non-operator users --------------------
+type RepoPermission = "none" | "read" | "write";
+const permissionCache = new Map<string, { at: number; perm: RepoPermission }>();
+const PERMISSION_TTL_MS = 5 * 60_000;
+
+/** What the signed-in user's own token can do on `repo` (cached for 5 minutes). */
+async function repoPermission(c: Context, session: Session, repo: string): Promise<RepoPermission> {
+  const key = `${session.login}|${repo.toLowerCase()}`;
+  const hit = permissionCache.get(key);
+  if (hit && Date.now() - hit.at < PERMISSION_TTL_MS) return hit.perm;
+  const [owner, name] = repo.split("/");
+  let perm: RepoPermission = "none";
+  if (owner && name) {
+    try {
+      const token = await tokenForSession(c, session);
+      const { data } = await new Octokit({ auth: token }).rest.repos.get({ owner, repo: name });
+      const p = data.permissions;
+      perm = p && (p.admin || p.maintain || p.push) ? "write" : "read";
+    } catch {
+      perm = "none";
+    }
+  }
+  if (permissionCache.size > 2000) permissionCache.clear();
+  permissionCache.set(key, { at: Date.now(), perm });
+  return perm;
+}
+
+/**
+ * Whether the caller may see (or, with `need: "write"`, change) data for `repo`.
+ * Operators always may; other signed-in users need that access on GitHub.
+ */
+async function callerCanAccessRepo(
+  c: Context,
+  repo: string,
+  need: "read" | "write" = "read",
+): Promise<boolean> {
+  if (isOperator(c)) return true;
+  const session = currentSession(c);
+  if (!session) return false;
+  const perm = await repoPermission(c, session, repo);
+  return need === "read" ? perm !== "none" : perm === "write";
+}
+
+// --- Which repos may use the SERVER token --------------------------------------
+let serverLoginPromise: Promise<string | null> | null = null;
+
+/** The login behind GITHUB_TOKEN (PAT mode), cached; null when unknown. */
+function serverTokenLogin(): Promise<string | null> {
+  if (env.GITHUB_MODE !== "pat") return Promise.resolve(null);
+  if (!serverLoginPromise) {
+    serverLoginPromise = api
+      .authenticatedLogin(new Octokit({ auth: env.GITHUB_TOKEN }))
+      .then((login) => {
+        if (!login) serverLoginPromise = null; // retry next time
+        return login;
+      });
+  }
+  return serverLoginPromise;
+}
+
+/** `owner/name` matched against comma-separated `owner/name` or `owner/*` patterns. */
+export function matchesRepoPatterns(repo: string, patterns: string): boolean {
+  const r = repo.trim().toLowerCase();
+  return patterns
+    .split(",")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean)
+    .some((p) => (p.endsWith("/*") ? r.startsWith(p.slice(0, -1)) : r === p));
+}
+
+/**
+ * The operator's own repos may be hunted with the server token: repos owned by
+ * the GITHUB_TOKEN account, plus anything listed in OPERATOR_REPOS. A stranger's
+ * repo whose connection is missing or lapsed must NOT fall back to it — that made
+ * the operator's account post reviews on other people's public PRs, on the
+ * operator's model bill.
+ */
+async function mayUseServerToken(repo: string): Promise<boolean> {
+  if (env.GITHUB_MODE === "app") return true; // installation tokens are scoped by GitHub
+  if (matchesRepoPatterns(repo, env.OPERATOR_REPOS)) return true;
+  const login = await serverTokenLogin();
+  return Boolean(login && repo.toLowerCase().startsWith(`${login}/`));
 }
 
 /**
@@ -193,6 +337,8 @@ const LOGIN_NOTICES: Record<string, string> = {
   exchange: "GitHub rejected the login exchange — check the OAuth App's client ID and secret.",
   user: "Signed in, but your GitHub profile could not be read. Please try again.",
   denied: "That GitHub account is not allowed to sign in to this instance.",
+  closed:
+    "This instance only admits listed GitHub accounts, and none are listed yet. The operator must set ALLOWED_GITHUB_LOGINS (or ALLOW_ANY_GITHUB_LOGIN=true).",
   disabled: "GitHub login is not configured on this server.",
 };
 
@@ -209,16 +355,34 @@ function oauthCfg() {
 /** Refresh a stored per-repo token shortly before it expires, re-sealing it. */
 const REPO_REFRESH_SKEW_MS = 60_000;
 
-/**
- * The token to act as for this repo: the user who connected it, when we still have
- * their (refreshable) token. Null means fall back to the server token — correct for
- * the operator's own repo, and the graceful path for mappings lost on restart.
- */
-async function huntTokenFor(repo: string): Promise<string | null> {
-  if (env.GITHUB_MODE === "app") return null; // App mode uses installation tokens.
-  const conn = await recallRepoConnection(repo, sessionKey());
-  if (!conn) return null;
+/** Who a webhook-triggered hunt acts as. */
+export type HuntAuth =
+  | { kind: "user"; token: string; login: string }
+  | { kind: "server" }
+  | { kind: "skip"; reason: string };
 
+/**
+ * The identity to act as for this repo: the user who connected it (refreshing
+ * their token when needed), else the server token ONLY for the operator's own
+ * repos, else skip. App mode always uses the installation token.
+ */
+async function huntAuthFor(repo: string): Promise<HuntAuth> {
+  if (env.GITHUB_MODE === "app") return { kind: "server" };
+  const conn = await recallRepoConnection(repo, sessionKey());
+  if (conn) return { kind: "user", token: await freshRepoToken(repo, conn), login: conn.login };
+  if (await mayUseServerToken(repo)) return { kind: "server" };
+  return {
+    kind: "skip",
+    reason:
+      "no connected user for this repo (connection missing or expired) and it is not an operator repo — reconnect it, or add it to OPERATOR_REPOS",
+  };
+}
+
+/** Refresh a stored per-repo token shortly before it expires, re-sealing it. */
+async function freshRepoToken(
+  repo: string,
+  conn: { login: string; token: string; expiresAt?: number; refreshToken?: string },
+): Promise<string> {
   const expiring = typeof conn.expiresAt === "number";
   if (!expiring || conn.expiresAt! - Date.now() > REPO_REFRESH_SKEW_MS) return conn.token;
   if (!conn.refreshToken || !oauthEnabled()) return conn.token;
@@ -302,7 +466,21 @@ export function huntErrorDetail(e: unknown): { message: string; code: string; hi
       hint: "The model provider account is out of credit or over quota. Top it up, or set a different LLM_PROVIDER/key.",
     };
   }
-  if (/unauthorized|bad credentials|401/i.test(message)) {
+  if (code === "LlmTimeoutError" || /timed out after/i.test(message)) {
+    return {
+      message,
+      code,
+      hint: "The model provider did not answer in time. Retry, pick a faster model, or raise LLM_TIMEOUT_MS.",
+    };
+  }
+  if (/unauthorized|bad credentials|invalid (x-)?api[ -]?key|api key not valid|401/i.test(message) || errStatus(e) === 401) {
+    if (isModelProviderError(e)) {
+      return {
+        message: message || "The model provider rejected the API key.",
+        code,
+        hint: "The model provider rejected the key — check LLM_API_KEY (or GOOGLE_GENERATIVE_AI_API_KEY for Gemini) and LLM_PROVIDER.",
+      };
+    }
     return {
       message: message || "GitHub rejected the token.",
       code,
@@ -320,6 +498,31 @@ export function huntErrorDetail(e: unknown): { message: string; code: string; hi
     code,
     hint: "Check the server logs for the full trace.",
   };
+}
+
+/** HTTP status from either an Octokit error (status) or an AI SDK error (statusCode). */
+function errStatus(e: unknown): number | undefined {
+  const o = e as { status?: unknown; statusCode?: unknown } | null;
+  if (typeof o?.status === "number") return o.status;
+  if (typeof o?.statusCode === "number") return o.statusCode;
+  return undefined;
+}
+
+/**
+ * True for errors raised by the model provider (AI SDK), not GitHub: they carry
+ * `statusCode`/`url` or an "AI_" name, and their messages talk about API keys.
+ * A provider 401 used to be shown with the GITHUB_TOKEN hint.
+ */
+export function isModelProviderError(e: unknown): boolean {
+  const o = e as { statusCode?: unknown; url?: unknown; name?: unknown; message?: unknown } | null;
+  if (!o) return false;
+  if (typeof o.statusCode === "number") return true;
+  if (typeof o.name === "string" && o.name.startsWith("AI_")) return true;
+  if (typeof o.url === "string" && !/github\.com/i.test(o.url)) return true;
+  if (typeof o.message === "string") {
+    if (/generateStructured|api[ -]?key|anthropic|openai|gemini|openrouter|deepseek|ollama/i.test(o.message)) return true;
+  }
+  return false;
 }
 
 function githubStatus(e: unknown): number | undefined {
@@ -366,6 +569,8 @@ async function runHuntForPr(
   userToken?: string | null,
   /** Pre-generated id for async callers that return it before the hunt finishes. */
   huntId?: string,
+  /** GitHub login that requested this hunt through the API/UI (scopes /api/hunts). */
+  requestedBy?: string,
 ): Promise<HuntRecord | null> {
   // Per-PR mutual exclusion: a debounced synchronize hunt and a manual @bot
   // hunt must not run concurrently (duplicate inline comments + double spend).
@@ -381,6 +586,7 @@ async function runHuntForPr(
       installationId,
       userToken,
       huntId,
+      requestedBy,
     );
   } finally {
     runningHunts.delete(huntKey);
@@ -395,11 +601,12 @@ async function runHuntForPrInner(
   installationId?: number,
   userToken?: string | null,
   huntId?: string,
+  requestedBy?: string,
 ): Promise<HuntRecord | null> {
   // Act as the user who connected this repo when we know them, so the review is
-  // attributed to them and constrained by their own permissions. Falls back to the
-  // server token (operator's own repo, App mode, or a mapping lost on restart).
-  const octokit = userToken ? new Octokit({ auth: userToken }) : await getOctokit(installationId);
+  // attributed to them and constrained by their own permissions. Callers only
+  // pass no token when the server token is allowed for this repo (huntAuthFor).
+  const octokit = await octokitFor(installationId, userToken);
 
   // Re-fetch current state; drop closed/draft/stale before spending.
   const pr = await api.getPr(octokit, owner, repo, prNumber);
@@ -412,18 +619,6 @@ async function runHuntForPrInner(
     throw new HuntRateLimitedError("max hunts per PR per hour reached");
   }
 
-  // Spend protection: refuse before any model call when the month is over budget.
-  const capUsd = env.MONTHLY_COST_CAP_USD;
-  if (capUsd > 0) {
-    const monthStart = new Date();
-    monthStart.setUTCDate(1);
-    monthStart.setUTCHours(0, 0, 0, 0);
-    const spend = await hunts.spendSince(monthStart.toISOString());
-    if (overCap(spend, capUsd)) {
-      throw new HuntBudgetError(capMessage(spend, capUsd), spend, capUsd);
-    }
-  }
-
   const pending = pendingStatus();
   await api.setCommitStatus(octokit, owner, repo, pr.headSha, {
     context: pending.context,
@@ -432,7 +627,16 @@ async function runHuntForPrInner(
   });
 
   try {
-    return await huntOpenPr(octokit, owner, repo, prNumber, pr, huntId);
+    // Spend protection: refuse before any model call when the month is over
+    // budget. Inside the try so the refusal reaches the PR as a status instead of
+    // vanishing into the server log.
+    await assertWithinBudget();
+    // Who "we" are on GitHub, so our markers can't be spoofed by other commenters.
+    const botLogin = await api.authenticatedLogin(
+      octokit,
+      env.GITHUB_MODE === "app" && !userToken ? `${env.GITHUB_APP_SLUG}[bot]` : undefined,
+    );
+    return await huntOpenPr(octokit, owner, repo, prNumber, pr, huntId, botLogin, requestedBy);
   } catch (e) {
     // Never leave the PR stuck on "pending". Budget refusals say why; everything
     // else uses the voice-flavored error copy.
@@ -443,6 +647,22 @@ async function runHuntForPrInner(
     await api.setCommitStatus(octokit, owner, repo, pr.headSha, err);
     throw e;
   }
+}
+
+/** The client a hunt uses: the connecting user's token, else the server/installation token. */
+async function octokitFor(installationId?: number, userToken?: string | null): Promise<Octokit> {
+  return userToken ? new Octokit({ auth: userToken }) : getOctokit(installationId);
+}
+
+/** Throws HuntBudgetError when month-to-date spend has reached MONTHLY_COST_CAP_USD. */
+async function assertWithinBudget(): Promise<void> {
+  const capUsd = env.MONTHLY_COST_CAP_USD;
+  if (!(capUsd > 0)) return;
+  const monthStart = new Date();
+  monthStart.setUTCDate(1);
+  monthStart.setUTCHours(0, 0, 0, 0);
+  const spend = await hunts.spendSince(monthStart.toISOString());
+  if (overCap(spend, capUsd)) throw new HuntBudgetError(capMessage(spend, capUsd), spend, capUsd);
 }
 
 /**
@@ -458,6 +678,8 @@ async function nothingToHunt(
   pr: Awaited<ReturnType<typeof api.getPr>>,
   skipped: Array<{ path: string; reason: string }>,
   huntId?: string,
+  botLogin?: string | null,
+  requestedBy?: string,
 ): Promise<HuntRecord> {
   const byReason = new Map<string, number>();
   for (const s of skipped) byReason.set(s.reason, (byReason.get(s.reason) ?? 0) + 1);
@@ -475,6 +697,7 @@ async function nothingToHunt(
           `Skipped: ${summary}.\n\nIf this looks wrong, check that the changes are not all ` +
           "lockfiles, generated or vendored code, binaries, or pure renames — those are skipped by design.",
       ),
+      botLogin,
     ),
   );
   await api.setCommitStatus(octokit, owner, repo, pr.headSha, nothingToHuntStatus());
@@ -493,6 +716,7 @@ async function nothingToHunt(
     keptCount: 0,
     topFindings: [],
     finishedAt: new Date().toISOString(),
+    ...(requestedBy ? { requestedBy } : {}),
   };
   await hunts.save(record);
   return record;
@@ -505,6 +729,8 @@ async function huntOpenPr(
   prNumber: number,
   pr: Awaited<ReturnType<typeof api.getPr>>,
   huntId?: string,
+  botLogin?: string | null,
+  requestedBy?: string,
 ): Promise<HuntRecord> {
   const files = await api.listFiles(octokit, owner, repo, prNumber);
   const repoRules = await readGuidelines(octokit, owner, repo, pr.baseRef);
@@ -518,7 +744,7 @@ async function huntOpenPr(
   // filtered). Running the model here would burn calls and then post a green
   // "All clear — the hunter searched every changed line" over a PR it never read.
   if (huntedFiles.length === 0) {
-    return nothingToHunt(octokit, owner, repo, prNumber, pr, skippedFiles, huntId);
+    return nothingToHunt(octokit, owner, repo, prNumber, pr, skippedFiles, huntId, botLogin, requestedBy);
   }
 
   // Input budget (~30k tokens, step 5): the diff gets priority,
@@ -538,9 +764,10 @@ async function huntOpenPr(
   const sessionId = `bh-${randomUUID()}`;
   // Token usage accumulates across all passes (retries and the repair call included).
   const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
-  const addUsage = (u: { inputTokens: number; outputTokens: number }): void => {
+  const addUsage = (u: { inputTokens: number; outputTokens: number; cachedInputTokens?: number }): void => {
     usage.inputTokens += u.inputTokens;
     usage.outputTokens += u.outputTokens;
+    if (u.cachedInputTokens) usage.cachedInputTokens = (usage.cachedInputTokens ?? 0) + u.cachedInputTokens;
   };
   const deps: HuntDeps = {
     review: ({ system, user }) =>
@@ -549,6 +776,7 @@ async function huntOpenPr(
         schema: ReviewOutput,
         system,
         prompt: user,
+        timeoutMs: env.LLM_TIMEOUT_MS,
         onUsage: addUsage,
       }),
     verify: ({ system, user }) =>
@@ -557,6 +785,7 @@ async function huntOpenPr(
         schema: Verdict,
         system,
         prompt: user,
+        timeoutMs: env.LLM_TIMEOUT_MS,
         onUsage: addUsage,
       }),
     seance: ({ system, user }) =>
@@ -565,6 +794,7 @@ async function huntOpenPr(
         schema: SeanceOutput,
         system,
         prompt: user,
+        timeoutMs: env.LLM_TIMEOUT_MS,
         onUsage: addUsage,
       }),
   };
@@ -572,15 +802,34 @@ async function huntOpenPr(
 
   // Linked issues: fetch the GitHub issues named in the PR, and surface any
   // tracker keys (Jira/Linear) as plain text. Untrusted; the prompts delimit it.
+  // `other/repo#7` is only fetched when it names THIS repo: fetching #7 here used
+  // the wrong issue, and fetching from the named repo could copy a private issue
+  // the token can read into a public report.
   const refs = parseIssueRefs(`${pr.title}\n${pr.body}`);
+  const thisRepo = `${owner}/${repo}`.toLowerCase();
+  const localNumbers = [
+    ...refs.github,
+    ...refs.crossRepo.filter((r) => r.repo.toLowerCase() === thisRepo).map((r) => r.number),
+  ];
+  const elsewhere = refs.crossRepo
+    .filter((r) => r.repo.toLowerCase() !== thisRepo)
+    .map((r) => `${r.repo}#${r.number}`);
   const fetchedIssues: Array<{ ref: string; title: string; body?: string }> = [];
-  for (const n of refs.github.slice(0, 5)) {
+  for (const n of [...new Set(localNumbers)].slice(0, 5)) {
     const issue = await api.getIssue(octokit, owner, repo, n);
-    if (issue) fetchedIssues.push({ ref: `#${n}`, title: issue.title, body: issue.body });
+    // Issue text is untrusted too: drop hidden comments/invisible characters.
+    if (issue) {
+      fetchedIssues.push({
+        ref: `#${n}`,
+        title: sanitizeText(issue.title).clean.trim(),
+        body: sanitizeText(issue.body).clean,
+      });
+    }
   }
   const linkedParts: string[] = [];
   if (fetchedIssues.length > 0) linkedParts.push(formatLinkedIssues(fetchedIssues));
-  if (refs.keys.length > 0) linkedParts.push(`Referenced tickets: ${refs.keys.slice(0, 10).join(", ")}`);
+  const textRefs = [...elsewhere, ...refs.keys].slice(0, 10);
+  if (textRefs.length > 0) linkedParts.push(`Referenced tickets (not fetched): ${textRefs.join(", ")}`);
   const linkedIssues = linkedParts.length > 0 ? linkedParts.join("\n") : "(none)";
 
   // Reviewer corrections for this repo: injected as extra review rules.
@@ -625,6 +874,7 @@ async function huntOpenPr(
           skipped: result.skipped,
           lurking: result.lurking,
           verifierFailed: result.verifierFailed,
+          unverifiedCount: result.unverifiedCount ?? 0,
           possessionAttempt: result.possessionAttempt,
           possessionNote: result.notes.find((n) => n.startsWith("POSSESSION:"))?.slice("POSSESSION:".length).trim(),
           counts: result.counts,
@@ -633,6 +883,7 @@ async function huntOpenPr(
           provider: providerDisplayName(env.LLM_PROVIDER),
         }),
       ),
+      botLogin,
     ),
   );
 
@@ -640,7 +891,7 @@ async function huntOpenPr(
   // both the fingerprint AND the path:line already commented, so a re-worded
   // finding on the same line can't post a second comment on a re-run.
   try {
-    const existing = await api.listExistingInline(octokit, owner, repo, prNumber);
+    const existing = await api.listExistingInline(octokit, owner, repo, prNumber, botLogin);
     const fresh = result.kept.filter((f) => {
       if (existing.fingerprints.has(f.fingerprint)) return false;
       if (f.position && api.hasNearbyComment(existing.positions, f.position.file, f.position.end_line)) {
@@ -672,7 +923,7 @@ async function huntOpenPr(
     console.warn("inline review skipped", {
       repo: `${owner}/${repo}`,
       pr: prNumber,
-      error: e instanceof Error ? e.name : "Error",
+      error: e instanceof Error ? `${e.name}: ${scrubSecrets(e.message).slice(0, 200)}` : "Error",
     });
   }
 
@@ -681,6 +932,13 @@ async function huntOpenPr(
     context: status.context,
     state: status.state,
     description: status.description,
+  });
+
+  // Unpriced models are charged at a conservative fallback (not $0), so the
+  // monthly cap still trips; LLM_PRICE_*_PER_M sets exact prices.
+  const cost = costForCap(usage, modelCfg.provider, modelCfg.model, {
+    inputPerM: env.LLM_PRICE_INPUT_PER_M,
+    outputPerM: env.LLM_PRICE_OUTPUT_PER_M,
   });
 
   // Only verifier drops count as "false alarms exorcised" (code-side trims don't).
@@ -705,9 +963,13 @@ async function huntOpenPr(
       line: f.position?.start_line ?? f.start_line,
     })),
     finishedAt: new Date().toISOString(),
-    ...(usage.inputTokens + usage.outputTokens > 0 ? { usage: { ...usage } } : {}),
-    costUsd: costOf(usage, modelCfg.provider, modelCfg.model),
+    ...(usage.inputTokens + usage.outputTokens > 0
+      ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } }
+      : {}),
+    costUsd: cost.usd,
+    ...(cost.estimated ? { costEstimated: true } : {}),
     model: modelCfg.model,
+    ...(requestedBy ? { requestedBy } : {}),
   };
   await hunts.save(record);
 
@@ -752,19 +1014,22 @@ webhooks.on(
     const prKey = `${target.owner}/${target.repo}#${target.prNumber}`;
     const run = () =>
       void queue.add(async () => {
-        // Resolve the connector's token here (not earlier) so a refresh inside the
+        // Resolve who to act as here (not earlier) so a token refresh inside the
         // queue still applies to this hunt.
-        const userToken = await huntTokenFor(`${target.owner}/${target.repo}`);
+        const repoFull = `${target.owner}/${target.repo}`;
+        const auth = await huntAuthFor(repoFull);
+        if (auth.kind === "skip") {
+          console.warn("hunt skipped", { repo: repoFull, pr: target.prNumber, reason: auth.reason });
+          return;
+        }
         return runHuntForPr(
           target.owner,
           target.repo,
           target.prNumber,
           target.headSha,
           target.installationId,
-          userToken,
-        ).catch((e) =>
-          logFailure(`${target.owner}/${target.repo}`, target.prNumber, e),
-        );
+          auth.kind === "user" ? auth.token : null,
+        ).catch((e) => logFailure(repoFull, target.prNumber, e));
       });
 
     if (p.action === "synchronize") {
@@ -786,7 +1051,7 @@ webhooks.on(
 const SPELLBOOK = `🎃 **Bug Hunter — spellbook**
 
 - \`@${env.BOT_HANDLE} hunt\` (or \`review\`) — hunt this PR now
-- \`@${env.BOT_HANDLE} seance\` (or \`summary\`) — regenerate the Séance Report
+- \`@${env.BOT_HANDLE} seance\` (or \`summary\`) — re-run the hunt and rebuild the Séance Report (a full hunt, same cost as \`hunt\`)
 - \`@${env.BOT_HANDLE} spellbook\` (or \`help\`) — this list
 
 Every hunt runs an AI review + a skeptical verifier pass, detects possession attempts, and posts the 🔮 Séance Report.`;
@@ -858,50 +1123,65 @@ async function handleLearningCommand(opts: {
   return true;
 }
 
-// Commands (Step 4): issue_comment on a PR mentioning the bot.
+// Commands (Step 4): issue_comment on a PR mentioning the bot. The handler only
+// filters and enqueues; the work runs on commentQueue, off the webhook request.
 webhooks.on("issue_comment.created", async ({ id, payload }) => {
   const p = payload as PrWebhookPayload;
   if (!rememberDelivery(id)) return;
   if (isSelfEvent(p)) return;
   if (!p.issue?.pull_request) return; // only PR comments
+  const body = p.comment?.body ?? "";
+  if (parseCommand(body, env.BOT_HANDLE).kind === "none") return;
+  void commentQueue.add(() =>
+    handleIssueComment(p).catch((e) => {
+      seenDeliveries.delete(id); // let a manual redelivery run again
+      logFailure(p.repository?.full_name ?? "?", p.issue?.number ?? 0, e);
+    }),
+  );
+});
 
+// Per-PR cooldown for help replies (anyone can mention the bot).
+const helpCooldown = new Map<string, number>();
+
+async function handleIssueComment(p: PrWebhookPayload): Promise<void> {
   const body = p.comment?.body ?? "";
   const cmd = parseCommand(body, env.BOT_HANDLE);
-  if (cmd.kind === "none") return;
-
   const full = p.repository?.full_name;
-  if (!full) return;
+  if (!full || !p.issue) return;
   const [owner, repo] = full.split("/");
   if (!owner || !repo) return;
   const pr = p.issue.number;
   const installationId = p.installation?.id;
+  const trusted = isTrustedCommander(p);
 
-  const userToken = await huntTokenFor(`${owner}/${repo}`);
-  const octokit = userToken
-    ? new Octokit({ auth: userToken })
-    : await getOctokit(installationId);
+  const auth = await huntAuthFor(full);
+  if (auth.kind === "skip") {
+    console.warn("comment ignored", { repo: full, pr, reason: auth.reason });
+    return;
+  }
+  const userToken = auth.kind === "user" ? auth.token : null;
+  const octokit = await octokitFor(installationId, userToken);
 
   // Reviewer corrections: teach/forget/list before the hunt commands.
   const handled = await handleLearningCommand({
     body,
     owner,
     repo,
-    trusted: isTrustedCommander(p),
+    trusted,
     ...(p.comment?.html_url ? { commentUrl: p.comment.html_url } : {}),
     reply: (text) => api.replyComment(octokit, owner, repo, pr, text),
   });
   if (handled) return;
 
-  if (p.comment?.id) await api.addReaction(octokit, owner, repo, p.comment.id, "eyes");
-
   if (cmd.kind === "hunt" || cmd.kind === "seance") {
     // Spend protection: only collaborators+ can trigger hunts, max one per PR
     // per cooldown window.
-    if (!isTrustedCommander(p)) return;
+    if (!trusted) return;
     const key = `${owner}/${repo}#${pr}`;
     if (Date.now() - (commandCooldown.get(key) ?? 0) < COMMAND_COOLDOWN_MS) return;
     commandCooldown.set(key, Date.now());
     if (commandCooldown.size > 1000) commandCooldown.clear();
+    if (p.comment?.id) await api.addReaction(octokit, owner, repo, p.comment.id, "eyes");
     void queue.add(() =>
       runHuntForPr(owner, repo, pr, undefined, installationId, userToken).catch((e) =>
         logFailure(`${owner}/${repo}`, pr, e),
@@ -909,9 +1189,17 @@ webhooks.on("issue_comment.created", async ({ id, payload }) => {
     );
     return;
   }
-  // spellbook / unknown
+
+  // spellbook, or an unknown command from a collaborator: one help reply per PR
+  // per cooldown. Unknown commands from outsiders get nothing (anyone can type
+  // @bughunter, and every reply is a comment the operator's account posts).
+  if (cmd.kind === "unknown" && !trusted) return;
+  const helpKey = `${owner}/${repo}#${pr}`;
+  if (Date.now() - (helpCooldown.get(helpKey) ?? 0) < COMMAND_COOLDOWN_MS) return;
+  helpCooldown.set(helpKey, Date.now());
+  if (helpCooldown.size > 1000) helpCooldown.clear();
   await api.replyComment(octokit, owner, repo, pr, SPELLBOOK).catch(() => {});
-});
+}
 
 // Reviewer corrections can also arrive as replies on an inline review comment
 // (the natural place to say "wrong: that's validated upstream").
@@ -919,20 +1207,29 @@ webhooks.on("pull_request_review_comment.created", async ({ id, payload }) => {
   const p = payload as PrWebhookPayload;
   if (!rememberDelivery(id)) return;
   if (isSelfEvent(p)) return;
+  if (parseLearningCommand(p.comment?.body ?? "", env.BOT_HANDLE).kind === "none") return;
+  void commentQueue.add(() =>
+    handleReviewCommentReply(p).catch((e) => {
+      seenDeliveries.delete(id);
+      logFailure(p.repository?.full_name ?? "?", p.pull_request?.number ?? 0, e);
+    }),
+  );
+});
 
+async function handleReviewCommentReply(p: PrWebhookPayload): Promise<void> {
   const full = p.repository?.full_name;
   const pr = p.pull_request?.number;
   const commentId = p.comment?.id;
   if (!full || typeof pr !== "number" || typeof commentId !== "number") return;
   const [owner, repo] = full.split("/");
   if (!owner || !repo) return;
-  if (p.comment?.in_reply_to_id === undefined && !p.comment?.body) return;
-  if (parseLearningCommand(p.comment?.body ?? "", env.BOT_HANDLE).kind === "none") return;
 
-  const userToken = await huntTokenFor(`${owner}/${repo}`);
-  const octokit = userToken
-    ? new Octokit({ auth: userToken })
-    : await getOctokit(p.installation?.id);
+  const auth = await huntAuthFor(full);
+  if (auth.kind === "skip") {
+    console.warn("comment ignored", { repo: full, pr, reason: auth.reason });
+    return;
+  }
+  const octokit = await octokitFor(p.installation?.id, auth.kind === "user" ? auth.token : null);
   await handleLearningCommand({
     body: p.comment?.body ?? "",
     owner,
@@ -940,8 +1237,8 @@ webhooks.on("pull_request_review_comment.created", async ({ id, payload }) => {
     trusted: isTrustedCommander(p),
     ...(p.comment?.html_url ? { commentUrl: p.comment.html_url } : {}),
     reply: (text) => api.replyToReviewComment(octokit, owner, repo, pr, commentId, text),
-  }).catch((e) => logFailure(`${owner}/${repo}`, pr, e));
-});
+  });
+}
 
 // GitHub App install lifecycle (Step 4): track which repos are connected.
 // These only update the in-memory set — they do not start hunts.
@@ -961,9 +1258,13 @@ webhooks.on("installation", async ({ id, payload }) => {
     for (const r of p.repositories ?? []) await addRepo(r.full_name);
     console.log("app installed", { account, repos: (p.repositories ?? []).length });
   } else if (p.action === "deleted") {
+    // Stored names are lowercase; compare lowercase (an org like "Acme" was never
+    // cleaned up) and AWAIT each removal (an un-awaited rejection kills Node 22).
+    for (const r of p.repositories ?? []) await removeRepo(r.full_name);
     if (account) {
+      const prefix = `${account.toLowerCase()}/`;
       for (const repo of await listRepos()) {
-        if (repo.startsWith(`${account}/`)) removeRepo(repo);
+        if (repo.toLowerCase().startsWith(prefix)) await removeRepo(repo);
       }
     }
     console.log("app uninstalled", { account });
@@ -1050,9 +1351,9 @@ app.get("/auth/github/callback", async (c) => {
   const user = await fetchUser(result.accessToken);
   if (!user) return c.redirect("/connect?login=user");
 
-  const allow = allowedLogins();
-  if (allow.size > 0 && !allow.has(user.login.toLowerCase())) {
-    return c.redirect("/connect?login=denied");
+  if (!loginAllowed(user.login)) {
+    const closed = allowedLogins().size === 0;
+    return c.redirect(`/connect?login=${closed ? "closed" : "denied"}`);
   }
 
   setCookie(
@@ -1127,11 +1428,34 @@ app.post("/webhooks/github", async (c) => {
   const id = c.req.header("x-github-delivery") ?? "";
   const name = c.req.header("x-github-event") ?? "";
   const signature = c.req.header("x-hub-signature-256") ?? "";
+
+  // Verify first, separately: a handler error used to come back as
+  // "401 bad signature", which looks like a secret mismatch in GitHub's UI.
+  let valid = false;
   try {
-    await webhooks.verifyAndReceive({ id, name, signature, payload: raw } as never);
-    return c.text("ok");
+    valid = signature.length > 0 && (await webhooks.verify(raw, signature));
   } catch {
-    return c.text("bad signature", 401);
+    valid = false;
+  }
+  if (!valid) return c.text("bad signature", 401);
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return c.text("bad payload", 400);
+  }
+  try {
+    await webhooks.receive({ id, name, payload } as never);
+    return c.text("ok");
+  } catch (e) {
+    seenDeliveries.delete(id); // a redelivery from GitHub should run again
+    console.error("webhook handler failed", {
+      event: name,
+      delivery: id,
+      error: e instanceof Error ? scrubSecrets(e.message).slice(0, 200) : "Error",
+    });
+    return c.text("handler error", 500);
   }
 });
 
@@ -1191,18 +1515,71 @@ app.post("/api/hunt", async (c) => {
   }
 
   // A signed-in user hunts as themselves; scripts with the shared secret use the
-  // server token as before.
+  // server token as before. In App mode the installation token is used, so a
+  // signed-in non-operator must have write access to the repo on GitHub — being
+  // able to sign in must not mean "can make the bot review any installed repo".
   const session = currentSession(c);
+  const operator = isOperator(c);
+  if (env.GITHUB_MODE === "app" && !operator && !(await callerCanAccessRepo(c, `${owner}/${repo}`, "write"))) {
+    return c.json({ error: `You need write access to ${owner}/${repo} to hunt it.`, code: "FORBIDDEN" }, 403);
+  }
   const userToken =
-    env.GITHUB_MODE === "pat" && session ? await tokenForSession(c, session) : null;
+    env.GITHUB_MODE === "pat" && session && !authSecret(c) ? await tokenForSession(c, session) : null;
+  const requestedBy = session?.login;
+  const key = `${owner}/${repo}#${prNumber}`;
 
   // Async mode: return a handle immediately and run in the background, so a slow
   // hunt (3 LLM calls, ~2 min) can't be cut off by a proxy/platform timeout.
   if (body.async === true) {
+    if (runningHunts.has(key)) {
+      return c.json(
+        {
+          error: `A hunt is already running for ${key}. Wait for it to finish — the result is posted on the PR.`,
+          code: "HUNT_IN_PROGRESS",
+        },
+        409,
+      );
+    }
+    // Cheap pre-check so a closed/draft/invisible PR fails now, not after polling.
+    try {
+      const pre = await api.getPr(await octokitFor(installationId, userToken), owner, repo, prNumber);
+      if (pre.state !== "open" || pre.draft) {
+        return c.json({ error: `Could not hunt ${key}: the PR is closed or a draft.`, code: "PR_NOT_HUNTABLE" }, 404);
+      }
+    } catch (e) {
+      const status = githubStatus(e);
+      if (status === 404 || status === 403 || status === 401) {
+        return c.json(
+          {
+            error: `Could not hunt ${key}: ${env.GITHUB_MODE === "app" ? "the GitHub App is not installed on it" : "the token cannot see it"}.`,
+            code: "PR_NOT_HUNTABLE",
+          },
+          404,
+        );
+      }
+      // Anything else: let the hunt itself report it.
+    }
     const huntId = `h_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    void runHuntForPr(owner, repo, prNumber, undefined, installationId, userToken, huntId).catch(
-      (e) => logFailure(`${owner}/${repo}`, prNumber, e),
-    );
+    rememberAsync(huntId, { status: "running", repo: `${owner}/${repo}`, requestedBy });
+    void runHuntForPr(owner, repo, prNumber, undefined, installationId, userToken, huntId, requestedBy)
+      .then((record) => {
+        if (record) asyncHunts.delete(huntId);
+        else
+          rememberAsync(huntId, {
+            status: "failed",
+            repo: `${owner}/${repo}`,
+            requestedBy,
+            error: runningHunts.has(key)
+              ? `A hunt is already running for ${key}.`
+              : `Could not hunt ${key}: the PR is closed, a draft, or not visible.`,
+            code: runningHunts.has(key) ? "HUNT_IN_PROGRESS" : "PR_NOT_HUNTABLE",
+          });
+      })
+      .catch((e) => {
+        logFailure(`${owner}/${repo}`, prNumber, e);
+        const d = asyncFailure(e);
+        rememberAsync(huntId, { status: "failed", repo: `${owner}/${repo}`, requestedBy, ...d });
+      });
     return c.json(
       { id: huntId, status: "running", repo: `${owner}/${repo}`, prNumber },
       202,
@@ -1217,15 +1594,17 @@ app.post("/api/hunt", async (c) => {
       undefined,
       installationId,
       userToken,
+      undefined,
+      requestedBy,
     );
     if (!record) {
       // runHuntForPr returns null for two very different reasons. Telling someone
       // their PR is "closed, draft, not found, OR already running" is unactionable;
       // say which one it is.
-      if (runningHunts.has(`${owner}/${repo}#${prNumber}`)) {
+      if (runningHunts.has(key)) {
         return c.json(
           {
-            error: `A hunt is already running for ${owner}/${repo}#${prNumber}. Wait for it to finish — the result is posted on the PR.`,
+            error: `A hunt is already running for ${key}. Wait for it to finish — the result is posted on the PR.`,
             code: "HUNT_IN_PROGRESS",
           },
           409,
@@ -1233,7 +1612,7 @@ app.post("/api/hunt", async (c) => {
       }
       return c.json(
         {
-          error: `Could not hunt ${owner}/${repo}#${prNumber}: the PR is closed, is a draft, or ${env.GITHUB_MODE === "app" ? "the GitHub App is not installed on it" : "the token cannot see it"}.`,
+          error: `Could not hunt ${key}: the PR is closed, is a draft, or ${env.GITHUB_MODE === "app" ? "the GitHub App is not installed on it" : "the token cannot see it"}.`,
           code: "PR_NOT_HUNTABLE",
         },
         404,
@@ -1241,30 +1620,62 @@ app.post("/api/hunt", async (c) => {
     }
     return c.json(record);
   } catch (e) {
-    if (e instanceof HuntBudgetError) {
-      return c.json(
-        {
-          error: e.message,
-          code: "BUDGET_REACHED",
-          spendUsd: Number(e.spendUsd.toFixed(4)),
-          capUsd: e.capUsd,
-        },
-        402,
-      );
-    }
-    if (e instanceof HuntRateLimitedError) {
-      return c.json(
-        { error: "Rate limited: max 10 hunts per PR per hour.", code: "RATE_LIMITED" },
-        429,
-      );
-    }
-    logFailure(`${owner}/${repo}`, prNumber, e);
-    // Return the actual, scrubbed cause. "{"error":"Error"}" told the user nothing
-    // and hid things like "Insufficient account funds" from the model provider.
-    const detail = huntErrorDetail(e);
-    return c.json({ error: detail.message, code: detail.code, hint: detail.hint }, 500);
+    const d = asyncFailure(e);
+    if (d.code !== "BUDGET_REACHED" && d.code !== "RATE_LIMITED") logFailure(`${owner}/${repo}`, prNumber, e);
+    return c.json(d, d.httpStatus as 402 | 429 | 500);
   }
 });
+
+// --- Async hunt state ---------------------------------------------------------
+// A background hunt that fails never produces a HuntRecord, so the /connect page
+// used to poll for minutes and then say "timed out". Its outcome is kept here.
+type AsyncState = {
+  status: "running" | "failed";
+  repo: string;
+  requestedBy?: string;
+  error?: string;
+  code?: string;
+  hint?: string;
+  spendUsd?: number;
+  capUsd?: number;
+};
+const asyncHunts = new Map<string, AsyncState>();
+
+function rememberAsync(id: string, state: AsyncState): void {
+  asyncHunts.set(id, state);
+  while (asyncHunts.size > 500) {
+    const oldest = asyncHunts.keys().next().value;
+    if (oldest === undefined) break;
+    asyncHunts.delete(oldest);
+  }
+}
+
+/** One mapping from a hunt exception to the API's error body (sync and async). */
+function asyncFailure(e: unknown): {
+  error: string;
+  code: string;
+  hint?: string;
+  spendUsd?: number;
+  capUsd?: number;
+  httpStatus: number;
+} {
+  if (e instanceof HuntBudgetError) {
+    return {
+      error: e.message,
+      code: "BUDGET_REACHED",
+      spendUsd: Number(e.spendUsd.toFixed(4)),
+      capUsd: e.capUsd,
+      httpStatus: 402,
+    };
+  }
+  if (e instanceof HuntRateLimitedError) {
+    return { error: "Rate limited: max 10 hunts per PR per hour.", code: "RATE_LIMITED", httpStatus: 429 };
+  }
+  // Return the actual, scrubbed cause. "{"error":"Error"}" told the user nothing
+  // and hid things like "Insufficient account funds" from the model provider.
+  const detail = huntErrorDetail(e);
+  return { error: detail.message, code: detail.code, hint: detail.hint, httpStatus: 500 };
+}
 
 // Auto-connect (Option B): create a webhook on a repo using the PAT.
 app.post("/api/connect", async (c) => {
@@ -1365,14 +1776,63 @@ app.post("/api/connect", async (c) => {
   }
 });
 
+/**
+ * Keep only items whose repo the caller may see. Operators see everything; a
+ * signed-in non-operator sees repos their GitHub token can read, plus anything
+ * they requested themselves. Every signed-in user used to see every hunt.
+ */
+async function visibleTo<T>(
+  c: Context,
+  items: T[],
+  repoOf: (item: T) => string,
+  requestedByOf: (item: T) => string | undefined = () => undefined,
+): Promise<T[]> {
+  if (isOperator(c)) return items;
+  const session = currentSession(c);
+  if (!session) return [];
+  const repos = [...new Set(items.map((i) => repoOf(i).toLowerCase()))];
+  const allowed = new Set<string>();
+  await Promise.all(
+    repos.map(async (r) => {
+      if (await callerCanAccessRepo(c, r, "read")) allowed.add(r);
+    }),
+  );
+  return items.filter(
+    (i) => allowed.has(repoOf(i).toLowerCase()) || requestedByOf(i) === session.login,
+  );
+}
+
 app.get("/api/hunts", async (c) => {
   if (!isAuthorized(c)) return c.json({ error: "unauthorized" }, 401);
-  return c.json(await hunts.list(50));
+  return c.json(await visibleTo(c, await hunts.list(50), (r) => r.repo, (r) => r.requestedBy));
 });
 app.get("/api/hunts/:id", async (c) => {
   if (!isAuthorized(c)) return c.json({ error: "unauthorized" }, 401);
-  const rec = await hunts.get(c.req.param("id"));
-  return rec ? c.json(rec) : c.json({ error: "not found" }, 404);
+  const id = c.req.param("id");
+  const rec = await hunts.get(id);
+  if (rec) {
+    const [visible] = await visibleTo(c, [rec], (r) => r.repo, (r) => r.requestedBy);
+    return visible ? c.json(visible) : c.json({ error: "not found" }, 404);
+  }
+  // A background (async) hunt that is still running or has failed.
+  const state = asyncHunts.get(id);
+  if (state) {
+    const [visible] = await visibleTo(c, [state], (s) => s.repo, (s) => s.requestedBy);
+    if (!visible) return c.json({ error: "not found" }, 404);
+    if (state.status === "running") return c.json({ id, status: "running" }, 202);
+    return c.json(
+      {
+        id,
+        status: "failed",
+        error: state.error ?? "The hunt failed.",
+        code: state.code ?? "HUNT_FAILED",
+        ...(state.hint ? { hint: state.hint } : {}),
+        ...(state.spendUsd !== undefined ? { spendUsd: state.spendUsd, capUsd: state.capUsd } : {}),
+      },
+      500,
+    );
+  }
+  return c.json({ error: "not found" }, 404);
 });
 
 // First-party analytics: a cookie-less page-view counter. No IP, no user agent,
@@ -1382,6 +1842,34 @@ const CORS_ANALYTICS = {
   "access-control-allow-methods": "POST, OPTIONS",
   "access-control-allow-headers": "content-type",
 };
+
+/** Paths worth counting. Anything else is bucketed, so the table can't be filled with junk paths. */
+const TRACKED_PATHS = new Set(["/", "/connect", "/dashboard", "/privacy", "/summoned"]);
+
+/** Map a reported path onto TRACKED_PATHS ("/" for a site root such as a Pages sub-path). */
+export function analyticsPath(raw: string): string {
+  let path: string;
+  try {
+    path = new URL(raw, "https://example.invalid").pathname;
+  } catch {
+    return "/";
+  }
+  const trimmed = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  if (TRACKED_PATHS.has(trimmed)) return trimmed;
+  // A landing served from a sub-path (GitHub Pages: /<repo>/ or /<repo>/index.html).
+  if (/^\/[^/]+\/(index\.html)?$/.test(path) || /^\/index\.html$/.test(path)) return "/";
+  return "/other";
+}
+
+/** Server-wide ceiling on recorded page views (the endpoint is public and CORS-open). */
+const PAGEVIEW_LIMIT_PER_MIN = 300;
+let pageviewWindow = { start: 0, count: 0 };
+
+function pageviewAllowed(now = Date.now()): boolean {
+  if (now - pageviewWindow.start >= 60_000) pageviewWindow = { start: now, count: 0 };
+  pageviewWindow.count += 1;
+  return pageviewWindow.count <= PAGEVIEW_LIMIT_PER_MIN;
+}
 
 app.options("/api/analytics/collect", (c) => c.body(null, 204, CORS_ANALYTICS));
 app.post("/api/analytics/collect", async (c) => {
@@ -1400,57 +1888,81 @@ app.post("/api/analytics/collect", async (c) => {
     // sendBeacon may deliver text/plain; fall back to the referer.
   }
   if (!raw) raw = c.req.header("referer") ?? "/";
-  let path: string;
-  try {
-    path = new URL(raw, "https://example.invalid").pathname;
-  } catch {
-    path = "/";
-  }
-  if (!path.startsWith("/") || path.startsWith("/api/")) path = "/";
-  await hunts.recordPageview(path.slice(0, 200)).catch(() => undefined);
+  if (!pageviewAllowed()) return c.body(null, 204, CORS_ANALYTICS);
+  await hunts.recordPageview(analyticsPath(raw)).catch(() => undefined);
   return c.body(null, 204, CORS_ANALYTICS);
 });
 
 app.get("/api/analytics/summary", async (c) => {
-  if (!isAuthorized(c)) return c.json({ error: "unauthorized" }, 401);
+  if (!isOperator(c)) return c.json({ error: "unauthorized" }, 401);
   const days = Math.min(90, Math.max(1, Number(c.req.query("days") ?? 7) || 7));
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
   return c.json({ days, ...(await hunts.pageviewSummary(since)) });
 });
 
 // Reviewer corrections ("learnings"), scoped per repo.
+// Reading needs read access to the repo on GitHub, deleting needs write access
+// (operators may do both everywhere).
 app.get("/api/learnings", async (c) => {
   if (!isAuthorized(c)) return c.json({ error: "unauthorized" }, 401);
   const repo = (c.req.query("repo") ?? "").trim().toLowerCase();
   if (!repo) return c.json({ error: "need ?repo=owner/repo" }, 400);
+  if (!(await callerCanAccessRepo(c, repo, "read"))) return c.json({ error: "not found" }, 404);
   return c.json(await hunts.listLearnings(repo, 50));
 });
 app.delete("/api/learnings/:id", async (c) => {
   if (!isAuthorized(c)) return c.json({ error: "unauthorized" }, 401);
   const repo = (c.req.query("repo") ?? "").trim().toLowerCase();
   if (!repo) return c.json({ error: "need ?repo=owner/repo" }, 400);
+  if (!(await callerCanAccessRepo(c, repo, "write"))) {
+    return c.json({ error: `You need write access to ${repo} to delete its learnings.` }, 403);
+  }
   return c.json({ ok: await hunts.deleteLearning(repo, c.req.param("id")) });
 });
 
+/**
+ * Private pages list repo names, PR titles, learnings and spend, so they need a
+ * signed-in user or the shared secret unless PUBLIC_DASHBOARD=true. Secret-only
+ * deployments get an HTTP Basic prompt (password = N8N_SHARED_SECRET).
+ */
+function privatePageDenied(c: Context, what: string): Response | null {
+  if (envFlag(env.PUBLIC_DASHBOARD) || isAuthorized(c)) return null;
+  const headers: Record<string, string> = oauthEnabled()
+    ? {}
+    : { "www-authenticate": 'Basic realm="Bug Hunter", charset="UTF-8"' };
+  return c.html(renderSignIn({ oauthEnabled: oauthEnabled(), what }), 401, headers);
+}
+
 // Results dashboard (Postgres when DATABASE_URL is set, else in-memory).
 app.get("/dashboard", async (c) => {
+  const denied = privatePageDenied(c, "dashboard");
+  if (denied) return denied;
+  // PUBLIC_DASHBOARD shows everything by the operator's choice; otherwise a
+  // signed-in non-operator only sees their own repos and no server-wide numbers.
+  const scoped = !envFlag(env.PUBLIC_DASHBOARD) && !isOperator(c);
   const monthStart = new Date();
   monthStart.setUTCDate(1);
   monthStart.setUTCHours(0, 0, 0, 0);
   const monthSpendUsd = await hunts.spendSince(monthStart.toISOString());
   const trafficSince = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const allHunts = await hunts.list(50);
+  const allLearnings = await hunts.recentLearnings(20);
   return c.html(
     renderDashboard(
-      await hunts.list(50),
-      await hunts.recentLearnings(20),
-      { monthSpendUsd, capUsd: env.MONTHLY_COST_CAP_USD },
-      await hunts.pageviewSummary(trafficSince),
+      scoped ? await visibleTo(c, allHunts, (r) => r.repo, (r) => r.requestedBy) : allHunts,
+      scoped ? await visibleTo(c, allLearnings, (l) => l.repo) : allLearnings,
+      { monthSpendUsd: scoped ? 0 : monthSpendUsd, capUsd: env.MONTHLY_COST_CAP_USD },
+      scoped ? { total: 0, top: [] } : await hunts.pageviewSummary(trafficSince),
+      { scoped },
     ),
   );
 });
-app.get("/summoned", async (c) =>
-  c.html(renderSummoned(await listRepos(), c.req.query("installation_id"))),
-);
+// GitHub redirects here after an App install. The installation id is fine to
+// echo; the list of connected repos is only shown to an operator.
+app.get("/summoned", async (c) => {
+  const canSeeRepos = envFlag(env.PUBLIC_DASHBOARD) || isOperator(c);
+  return c.html(renderSummoned(canSeeRepos ? await listRepos() : null, c.req.query("installation_id")));
+});
 
 // Static social/PWA assets (served from docs/ so Pages and the server share them).
 const ASSET_TYPES: Record<string, string> = {
@@ -1501,6 +2013,7 @@ app.notFound((c) => {
 import { fileURLToPath } from "node:url";
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
+  for (const w of bootWarnings(env)) console.warn(`⚠️  ${w}`);
   serve({ fetch: app.fetch, port: env.PORT }, (info) => {
     console.log(`🎃 Bug Hunter listening on http://localhost:${info.port}`);
   });

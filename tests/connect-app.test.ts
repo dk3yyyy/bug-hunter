@@ -9,7 +9,7 @@ process.env.GITHUB_APP_ID = "12345";
 process.env.GITHUB_APP_SLUG = "bug-hunter-test";
 process.env.GITHUB_PRIVATE_KEY_PATH = "/tmp/does-not-exist.pem";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
-process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
 process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 
 type HonoApp = { request: (input: string | URL, init?: RequestInit) => Response | Promise<Response> };

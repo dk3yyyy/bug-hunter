@@ -10,9 +10,19 @@
 // their permissions and the comment is attributed to them.
 //
 // The mapping lives in the store: Postgres when DATABASE_URL is set (survives
-// restarts/deploys), in-memory otherwise. A repo with no mapping falls back to the
-// server token until the user connects again.
-import { openSession, sealSession, SESSION_TTL_MS, type Session } from "./session";
+// restarts/deploys), in-memory otherwise. A repo with no mapping is NOT hunted with
+// the operator's token unless the operator owns it (see server.ts huntAuthFor):
+// falling back silently used to let strangers' public repos run as the operator.
+//
+// Sealed mappings carry an expiry so an abandoned connection eventually lapses,
+// but every successful recall slides it forward, so an active repo never drops
+// out from under its owner.
+import { openSession, sealSession, type Session } from "./session";
+
+/** How long a connection stays valid without being used. */
+export const REPO_CONNECTION_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+/** Re-seal (slide the expiry) once less than this much validity is left. */
+const RENEW_WITHIN_MS = 30 * 24 * 60 * 60 * 1000;
 import { store } from "./store";
 
 export type RepoConnection = {
@@ -38,7 +48,7 @@ export async function rememberRepoConnection(
   const payload: Session = {
     login: conn.login.toLowerCase(),
     token: conn.token,
-    exp: Date.now() + SESSION_TTL_MS,
+    exp: Date.now() + REPO_CONNECTION_TTL_MS,
     ...(conn.expiresAt ? { expiresAt: conn.expiresAt } : {}),
     ...(conn.refreshToken ? { refreshToken: conn.refreshToken } : {}),
   };
@@ -55,6 +65,13 @@ export async function recallRepoConnection(
   if (!sealed) return null;
   const session = openSession(sealed, secret, now);
   if (!session) return null;
+  if (session.exp - now < RENEW_WITHIN_MS) {
+    // Sliding expiry: an actively used connection never lapses. Best-effort — a
+    // failed re-seal just means the next recall tries again.
+    await store()
+      .setConnection(keyFor(repo), sealSession({ ...session, exp: now + REPO_CONNECTION_TTL_MS }, secret))
+      .catch(() => undefined);
+  }
   return {
     login: session.login,
     token: session.token,

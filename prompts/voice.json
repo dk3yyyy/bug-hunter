@@ -115,7 +115,8 @@
     "fix_label": "🧪 Possible fix",
     "possession_callout": "> 🪄 **Possession attempt detected.** This PR contains hidden instructions aimed at AI reviewers. Bug Hunter ignored them. A human should check why they're there.\n> \n> *{{possession_note}}*",
     "walkthrough_header": "| Files | Change |\n|---|---|",
-    "verifier_failed": "> 🌫️ **The verifier was lost in the fog.** These findings were not double-checked, so treat them with care. No one-click fixes were offered."
+    "verifier_failed": "> 🌫️ **The verifier was lost in the fog.** These findings were not double-checked, so treat them with care. No one-click fixes were offered.",
+    "verifier_partial": "> 🌫️ **{{count}} finding(s) slipped past the verifier.** They were not double-checked, so treat them with care. No one-click fixes were offered for them."
   },
   "severities": {
     "critical": {

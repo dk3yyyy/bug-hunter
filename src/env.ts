@@ -3,6 +3,33 @@
 
 import { z } from "zod";
 
+/**
+ * Values that have shipped in docs or .env.example. A secret anyone can read in
+ * this repo is not a secret: refuse to boot with one rather than run with a
+ * publicly known shared secret, webhook secret or session key.
+ */
+export const KNOWN_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set([
+  "change-me",
+  "change-me-too",
+  "changeme",
+  "replace-me",
+  "replace-me-with-a-random-secret-min-16-chars",
+  "your-secret-here",
+  "secret",
+]);
+
+const MIN_SECRET_CHARS = 16;
+
+function blankToUndefined(v: unknown): unknown {
+  return typeof v === "string" && v.trim() === "" ? undefined : v;
+}
+
+/** True for "true"/"1"/"yes"/"on" (any case). Env flags are strings. */
+export function envFlag(value: string | undefined, fallback = false): boolean {
+  if (value === undefined || value.trim() === "") return fallback;
+  return /^(true|1|yes|on)$/i.test(value.trim());
+}
+
 // Node 22+: load .env if present. Ignore if unavailable (env already set).
 const nodeProc = process as unknown as { loadEnvFile?: (p?: string) => void };
 try {
@@ -49,6 +76,16 @@ const schema = z.object({
   // Comma-separated GitHub logins allowed to sign in. Empty = anyone GitHub
   // authenticates, whose own token then limits what they can actually touch.
   ALLOWED_GITHUB_LOGINS: z.string().default(""),
+  // An empty allowlist used to mean "any GitHub account may sign in and spend this
+  // server's model key". It now means "nobody" unless this is explicitly true.
+  ALLOW_ANY_GITHUB_LOGIN: z.string().default("false"),
+  // Repos (owner/name or owner/*) that may be hunted with the SERVER token when no
+  // user has connected them. Empty = only repos owned by the GITHUB_TOKEN's own
+  // account. Third-party repos never fall back to the operator's token.
+  OPERATOR_REPOS: z.string().default(""),
+  // /dashboard and /summoned list repo names, PR titles, learnings and spend. They
+  // require sign-in (or the shared secret) unless this is explicitly true.
+  PUBLIC_DASHBOARD: z.string().default("false"),
   GOOGLE_GENERATIVE_AI_API_KEY: z.string().default(""),
   GEMINI_MODEL_REVIEW: z.string().default("gemini-flash-latest"),
   GEMINI_MODEL_FAST: z.string().default("gemini-flash-latest"),
@@ -61,6 +98,16 @@ const schema = z.object({
   LLM_BASE_URL: z.string().default(""),
   LLM_MODEL_REVIEW: z.string().default(""),
   LLM_MODEL_FAST: z.string().default(""),
+  // Hard timeout for a single model call (ms). A hung provider must not hold a
+  // queue slot forever.
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(5_000).max(900_000).default(120_000),
+  // Optional USD-per-1M-token prices for models the built-in table does not know.
+  // Without them an unpriced model is costed at a conservative fallback so the
+  // monthly cap still works.
+  // An empty value means "not set" (Number("") is 0, which would make every
+  // model free and silently disable the cap).
+  LLM_PRICE_INPUT_PER_M: z.preprocess(blankToUndefined, z.coerce.number().min(0).optional()),
+  LLM_PRICE_OUTPUT_PER_M: z.preprocess(blankToUndefined, z.coerce.number().min(0).optional()),
   // Postgres connection string for hunt history. Empty = in-memory (dev/test).
   DATABASE_URL: z.string().default(""),
   N8N_HUNT_WEBHOOK_URL: z.string().default(""),
@@ -75,19 +122,41 @@ const schema = z.object({
   ANALYTICS_ENABLED: z.string().default("true"),
   BOT_HANDLE: z.string().default("bughunter"),
 }).superRefine((v, ctx) => {
-  if (v.N8N_SHARED_SECRET === "change-me-too") {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["N8N_SHARED_SECRET"],
-      message: "N8N_SHARED_SECRET still has the documented default — set a random secret (min 16 chars)",
-    });
-  } else if (v.N8N_SHARED_SECRET.length < 16) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["N8N_SHARED_SECRET"],
-      message: "N8N_SHARED_SECRET must be at least 16 characters",
-    });
+  const secretIssue = (name: string, value: string, label: string): void => {
+    if (KNOWN_PLACEHOLDER_SECRETS.has(value.trim().toLowerCase())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [name],
+        message: `${label} still has a documented placeholder value — set a random secret (min ${MIN_SECRET_CHARS} chars)`,
+      });
+    } else if (value.length < MIN_SECRET_CHARS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [name],
+        message: `${label} must be at least ${MIN_SECRET_CHARS} characters`,
+      });
+    }
+  };
+  secretIssue("N8N_SHARED_SECRET", v.N8N_SHARED_SECRET, "N8N_SHARED_SECRET");
+  secretIssue("GITHUB_WEBHOOK_SECRET", v.GITHUB_WEBHOOK_SECRET, "GITHUB_WEBHOOK_SECRET");
+
+  const oauthOn = Boolean(v.GITHUB_OAUTH_CLIENT_ID.trim() && v.GITHUB_OAUTH_CLIENT_SECRET.trim());
+  if (oauthOn) {
+    // The session cookie carries a GitHub token. Its key must be its own secret,
+    // not something derived from the shared API secret.
+    if (!v.SESSION_SECRET.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["SESSION_SECRET"],
+        message: "SESSION_SECRET is required when GitHub login (GITHUB_OAUTH_CLIENT_ID/SECRET) is enabled",
+      });
+    } else {
+      secretIssue("SESSION_SECRET", v.SESSION_SECRET, "SESSION_SECRET");
+    }
+  } else if (v.SESSION_SECRET.trim()) {
+    secretIssue("SESSION_SECRET", v.SESSION_SECRET, "SESSION_SECRET");
   }
+
   if (v.GITHUB_MODE === "pat" && !v.GITHUB_TOKEN) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -102,7 +171,8 @@ const schema = z.object({
       message: "GITHUB_APP_ID and GITHUB_APP_SLUG are required when GITHUB_MODE=app",
     });
   }
-  if (v.LLM_PROVIDER !== "google" && !v.LLM_API_KEY) {
+  // Ollama runs locally and needs no key (models.ts and the CLI default it).
+  if (v.LLM_PROVIDER !== "google" && v.LLM_PROVIDER !== "ollama" && !v.LLM_API_KEY) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["LLM_API_KEY"],
@@ -168,3 +238,33 @@ if (!data.PUBLIC_URL.trim()) {
 }
 
 export const env: Env = data;
+
+/**
+ * Configuration that boots but is risky. Printed once at startup (names only,
+ * never values) so an operator sees it in the platform logs.
+ */
+export function bootWarnings(e: Env): string[] {
+  const warnings: string[] = [];
+  const oauthOn = Boolean(e.GITHUB_OAUTH_CLIENT_ID.trim() && e.GITHUB_OAUTH_CLIENT_SECRET.trim());
+  if (oauthOn && envFlag(e.ALLOW_ANY_GITHUB_LOGIN) && e.MONTHLY_COST_CAP_USD <= 0) {
+    warnings.push(
+      "ALLOW_ANY_GITHUB_LOGIN=true with no MONTHLY_COST_CAP_USD: any GitHub account can connect repos and spend this server's model key without limit.",
+    );
+  }
+  if (oauthOn && !envFlag(e.ALLOW_ANY_GITHUB_LOGIN) && !e.ALLOWED_GITHUB_LOGINS.trim()) {
+    warnings.push(
+      "GitHub login is configured but ALLOWED_GITHUB_LOGINS is empty, so nobody can sign in. Set ALLOWED_GITHUB_LOGINS (or ALLOW_ANY_GITHUB_LOGIN=true).",
+    );
+  }
+  if (e.MONTHLY_COST_CAP_USD > 0 && !e.DATABASE_URL.trim()) {
+    warnings.push(
+      "MONTHLY_COST_CAP_USD is set but DATABASE_URL is not: month-to-date spend is kept in memory and resets on every restart.",
+    );
+  }
+  if (envFlag(e.PUBLIC_DASHBOARD)) {
+    warnings.push(
+      "PUBLIC_DASHBOARD=true: /dashboard and /summoned show repo names, PR titles and learnings to anyone.",
+    );
+  }
+  return warnings;
+}

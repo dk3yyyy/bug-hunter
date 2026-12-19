@@ -42,8 +42,21 @@ export class HuntRateLimiter {
     private readonly windowMs = 60 * 60 * 1000,
   ) {}
 
+  /** Distinct keys currently tracked (for tests/diagnostics). */
+  get size(): number {
+    return this.hits.size;
+  }
+
+  /** Drop keys whose hits have all aged out (the map used to grow forever). */
+  prune(now: number = Date.now()): void {
+    for (const [key, times] of this.hits) {
+      if (times.every((t) => now - t >= this.windowMs)) this.hits.delete(key);
+    }
+  }
+
   /** Record a hunt for `key` if allowed. Returns false when the PR is over its limit. */
   tryAcquire(key: string, now: number = Date.now()): boolean {
+    if (this.hits.size > 1000) this.prune(now);
     const recent = (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
     if (recent.length >= this.maxPerWindow) {
       this.hits.set(key, recent);
@@ -62,6 +75,11 @@ export class BoundedSet {
 
   has(v: string): boolean {
     return this.items.has(v);
+  }
+
+  /** Forget a value (e.g. a delivery whose handler failed, so a redelivery runs). */
+  delete(v: string): void {
+    this.items.delete(v);
   }
 
   add(v: string): void {

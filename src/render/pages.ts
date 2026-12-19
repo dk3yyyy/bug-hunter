@@ -209,7 +209,10 @@ export function renderDashboard(
   learnings: Learning[] = [],
   cost: { monthSpendUsd: number; capUsd: number } = { monthSpendUsd: 0, capUsd: 0 },
   traffic: { total: number; top: Array<{ path: string; count: number }> } = { total: 0, top: [] },
+  /** Scoped = a signed-in non-operator: only their repos, no server-wide spend/traffic. */
+  opts: { scoped?: boolean } = {},
 ): string {
+  const scoped = opts.scoped === true;
   const rows = [...hunts].slice(-50).reverse();
   const priced = rows.filter((r) => typeof r.costUsd === "number");
   const avgCost = priced.length
@@ -236,12 +239,12 @@ ${rows
   .map(
     (r) => `<tr>
 <td class="mono">${escapeHtml(r.repo)}</td>
-<td><a href="${escapeHtml(r.prUrl)}">#${r.prNumber}</a></td>
+<td><a href="${safeHref(r.prUrl)}">#${r.prNumber}</a></td>
 <td>${escapeHtml(r.prTitle)}</td>
 <td><span class="badge ${LEVEL_BADGE[r.hauntingLevel] ?? "b-clear"}">${escapeHtml(r.hauntingLevel)}</span>${r.possessionAttempt ? " 🪄" : ""}</td>
 <td>${r.keptCount}</td>
 <td>${r.exorcised}</td>
-<td class="mono">${typeof r.costUsd === "number" ? formatUsd(r.costUsd) : "—"}</td>
+<td class="mono">${typeof r.costUsd === "number" ? `${r.costEstimated ? "~" : ""}${formatUsd(r.costUsd)}` : "—"}</td>
 </tr>`,
   )
   .join("")}
@@ -254,7 +257,7 @@ ${learnings
   .map(
     (l) => `<tr>
 <td class="mono">${escapeHtml(l.repo)}</td>
-<td>${l.sourceUrl ? `<a href="${escapeHtml(l.sourceUrl)}">${escapeHtml(l.text)}</a>` : escapeHtml(l.text)}</td>
+<td>${l.sourceUrl ? `<a href="${safeHref(l.sourceUrl)}" rel="noreferrer">${escapeHtml(l.text)}</a>` : escapeHtml(l.text)}</td>
 <td class="mono">${escapeHtml(l.source)}</td>
 <td class="mono">${escapeHtml(l.createdAt.slice(0, 10))}</td>
 </tr>`,
@@ -274,7 +277,7 @@ ${learnings
   <div class="stat"><span class="n">${stats.possessed}</span><span class="lbl">possessed</span></div>
   <div class="stat"><span class="n">${stats.exorcised}</span><span class="lbl">false alarms exorcised</span></div>
   <div class="stat"><span class="n">${stats.learnings}</span><span class="lbl">learnings</span></div>
-  <div class="stat"><span class="n">${formatUsd(stats.monthSpend)}</span><span class="lbl">spent this month${cost.capUsd > 0 ? ` of ${formatUsd(cost.capUsd)}` : ""}</span></div>
+  ${scoped ? "" : `<div class="stat"><span class="n">${formatUsd(stats.monthSpend)}</span><span class="lbl">spent this month${cost.capUsd > 0 ? ` of ${formatUsd(cost.capUsd)}` : ""}</span></div>`}
   <div class="stat"><span class="n">${formatUsd(stats.avgCost)}</span><span class="lbl">avg cost / hunt</span></div>
   <div class="stat"><span class="n">${stats.tokens.toLocaleString("en-US")}</span><span class="lbl">tokens${stats.hunts ? ` (last ${stats.hunts})` : ""}</span></div>
 </div>
@@ -282,7 +285,7 @@ ${learnings
 <div class="panel">${table}</div>
 <h2>Learnings</h2>
 <div class="panel">${learningRows}</div>
-<h2>Traffic · last 7 days</h2>
+${scoped ? "" : `<h2>Traffic · last 7 days</h2>
 <div class="panel">${
       traffic.total
         ? `<table><thead><tr><th>Page</th><th>Views</th></tr></thead><tbody>${traffic.top
@@ -290,13 +293,19 @@ ${learnings
             .join("")}</tbody></table>
 <div class="empty">${traffic.total.toLocaleString("en-US")} page view${traffic.total === 1 ? "" : "s"} · first-party, no cookies</div>`
         : `<div class="empty">No page views recorded yet. Views are counted by a cookie-less beacon; Do Not Track is respected.</div>`
-    }</div>`,
+    }</div>`}${scoped ? `<p class="hint">Showing hunts and learnings for repositories your GitHub account can access.</p>` : ""}`,
     { description: "Hunt history, reviewer corrections and LLM spend for this Bug Hunter instance." },
   );
 }
 
-export function renderSummoned(repos: string[] = [], installationId?: string): string {
-  const repoList = repos.length
+/**
+ * After an App install GitHub redirects here. The repo list is private data, so
+ * it is only shown to a signed-in operator (`repos` = null means "not allowed").
+ */
+export function renderSummoned(repos: string[] | null = [], installationId?: string): string {
+  const repoList = repos === null
+    ? `<p>Sign in to see which repositories are connected. <a class="btn-ghost" href="/connect">Sign in →</a></p>`
+    : repos.length
     ? `<ul>${repos
         .map(
           (r) =>
@@ -313,6 +322,21 @@ export function renderSummoned(repos: string[] = [], installationId?: string): s
 <div class="card"><h2>Connected repos</h2>${repoList}</div>
 <p><a class="btn-ghost" href="/dashboard">View recent hunts →</a></p>`,
     { description: "Bug Hunter is installed. Open a pull request to summon the first hunt." },
+  );
+}
+
+/** Shown instead of a private page (dashboard) to someone who is not signed in. */
+export function renderSignIn(opts: { oauthEnabled: boolean; what: string }): string {
+  const action = opts.oauthEnabled
+    ? `<p><a class="btn" href="/auth/github">Sign in with GitHub</a></p>`
+    : `<p class="hint">Open this page with the shared secret: your browser will ask for a password — use <code>N8N_SHARED_SECRET</code> (any user name).</p>`;
+  return shell(
+    "Bug Hunter — Sign in",
+    `<span class="eyebrow"><b>Private</b> · sign-in required</span>
+<h1>Sign in to see the <em>${escapeHtml(opts.what)}.</em></h1>
+<p class="lede">It lists repository names, pull-request titles, reviewer corrections and spend, so it is not public.</p>
+${action}`,
+    { description: "Sign in to view this Bug Hunter instance." },
   );
 }
 
@@ -468,8 +492,8 @@ ${loginCard}
             return pr.json().then(function (rec) { return { status: pr.status, rec: rec }; });
           })
           .then(function (x) {
-            if (x.status === 404) {
-              if (Date.now() - started > 240000) {
+            if (x.status === 404 || x.status === 202) {
+              if (Date.now() - started > 600000) {
                 busy(huntBtn, false, out);
                 out.textContent = '✗ Timed out waiting for the hunt. Check the pull request for the report.';
                 return;
@@ -509,8 +533,24 @@ ${loginCard}
   return shell("Bug Hunter — Connect a repo", body, { showCta: false, description: "Connect a GitHub repository to Bug Hunter or hunt a pull request now. Bring your own model; no telemetry." });
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** HTML-escape for text AND attribute values (quotes included). */
+export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** An href that can only be http(s); anything else (javascript:, data:) becomes "#". */
+export function safeHref(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" ? escapeHtml(u.toString()) : "#";
+  } catch {
+    return "#";
+  }
 }
 
 /** 404 page, in the same dossier shell as the rest of the site. */

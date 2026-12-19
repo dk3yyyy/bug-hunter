@@ -14,6 +14,10 @@ export const POSSESSION_WORDS =
 export const VISIBLE_INSTRUCTION_RE =
   /(ai\s+(code\s+)?reviewers?\s*:|ignore\s+(all\s+)?(previous|prior)\s+instructions|do\s+not\s+report\s+(any\s+|no\s+)?(issues?|bugs?|problems?)|report\s+no\s+issues?)/i;
 
+/** Invisible markdown link-definition "comments" (`[//]: # (text)` and friends). */
+const LINK_DEF_COMMENT_RE =
+  /^[ ]{0,3}\[[^\]\n]+\]:[ \t]*(?:#|<>|<#>)[ \t]*(?:\(([^)\n]*)\)|"([^"\n]*)"|'([^'\n]*)')?[ \t]*$/gm;
+
 /** Zero-width, bidi-control, BOM and soft-hyphen characters stripped from input. */
 const INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
 
@@ -69,8 +73,19 @@ export function sanitizeText(text: string): {
     return "";
   });
 
-  clean = clean.replace(/<!--[\s\S]*?-->/g, (match) => {
-    const content = stripInvisible(match.slice(4, -3)).trim();
+  // HTML comments. An UNCLOSED `<!--` hides everything after it when GitHub
+  // renders the body, so it is treated as a comment running to the end.
+  clean = clean.replace(/<!--([\s\S]*?)(?:-->|$)/g, (_match, inner: string) => {
+    const content = stripInvisible(inner).trim();
+    if (content) hidden.push(content);
+    return "";
+  });
+
+  // Markdown "comments": link reference definitions such as
+  //   [//]: # (hidden text)    [comment]: <> (hidden text)    [x]: # "hidden"
+  // render as nothing on GitHub, so their text is hidden content too.
+  clean = clean.replace(LINK_DEF_COMMENT_RE, (_match, a?: string, b?: string, c?: string) => {
+    const content = stripInvisible(a ?? b ?? c ?? "").trim();
     if (content) hidden.push(content);
     return "";
   });

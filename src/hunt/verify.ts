@@ -83,6 +83,7 @@ export function applyVerdict(
         fix_code: c.fix_code,
         fix_ok: false,
         position: null,
+        unverified: true,
       });
       continue;
     }
