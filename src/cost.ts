@@ -207,6 +207,48 @@ export function formatTokens(n: number): string {
   return groupDigits(String(value));
 }
 
+/**
+ * Price used for the monthly cap when a model is in no table and the operator set
+ * no LLM_PRICE_*_PER_M. Deliberately mid/high-tier so an unknown model is never
+ * treated as free (that silently disabled the cap).
+ */
+export const FALLBACK_PRICE: PriceRow = { inputPerM: 3, outputPerM: 15 };
+
+export interface PriceOverride {
+  inputPerM?: number;
+  outputPerM?: number;
+}
+
+/**
+ * Cost to charge against the cap. Order: operator override (both prices set) →
+ * built-in table → FALLBACK_PRICE (estimated: true). Ollama stays free.
+ */
+export function costForCap(
+  usage: TokenUsage,
+  provider: LlmProvider,
+  model: string,
+  override: PriceOverride = {},
+): { usd: number; estimated: boolean } {
+  if (
+    provider !== "ollama" &&
+    typeof override.inputPerM === "number" &&
+    typeof override.outputPerM === "number"
+  ) {
+    return { usd: costWith(usage, { inputPerM: override.inputPerM, outputPerM: override.outputPerM }), estimated: false };
+  }
+  const known = costOf(usage, provider, model);
+  if (known !== null) return { usd: known, estimated: false };
+  return { usd: costWith(usage, FALLBACK_PRICE), estimated: true };
+}
+
+function costWith(usage: TokenUsage, price: PriceRow): number {
+  const input = Math.max(0, usage.inputTokens);
+  const cached = Math.min(Math.max(0, usage.cachedInputTokens ?? 0), input);
+  const output = Math.max(0, usage.outputTokens);
+  const cachedRate = price.cachedInputPerM ?? price.inputPerM;
+  return ((input - cached) * price.inputPerM + cached * cachedRate + output * price.outputPerM) / 1_000_000;
+}
+
 /** Cap check. `capUsd` <= 0 means unlimited. */
 export function overCap(spendUsd: number, capUsd: number): boolean {
   if (!(capUsd > 0)) return false;

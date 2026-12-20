@@ -8,6 +8,13 @@ lint-rule violations. Results are normalized into `LintFinding`s and treated as
 Implementation: [`src/lint/index.ts`](../src/lint/index.ts) (runner) and
 [`src/lint/tools.ts`](../src/lint/tools.ts) (exec, probe, parsers, path helpers).
 
+> **Security:** only run the linters on code you trust. ESLint loads the
+> repository's own `eslint.config.*`, which is JavaScript — on a fork PR's
+> checkout that executes the PR author's code. Do not set `LINT_ENABLED=true` in
+> CI jobs that check out untrusted pull requests. File paths from the diff are
+> passed after `--` (and `-`-prefixed names as `./-name`), so a file named like a
+> flag cannot change a tool's options.
+
 ## Where they run today
 
 - **CLI:** `LINT_ENABLED=true bughunter review --staged` runs the installed tools

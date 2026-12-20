@@ -52,9 +52,10 @@ docker build -t bug-hunter .
 docker run --rm -p 3000:3000 --env-file .env bug-hunter
 ```
 
-The image runs `npx tsx src/server.ts` on `node:22-slim`. Dev dependencies are
-installed because `tsx` and TypeScript are used at runtime. Secrets are never
-baked into the image; pass them with `--env-file` or the platform's secret store.
+The image runs `node --import tsx src/server.ts` on `node:22-slim` as the
+unprivileged `node` user. `tsx` is a runtime dependency, so the image installs
+production dependencies only (`npm ci --omit=dev`). Secrets are never baked into
+the image; pass them with `--env-file` or the platform's secret store.
 Add `DATABASE_URL` to the same environment file to persist hunt history.
 
 If you use App mode with a PEM file, mount it and point
@@ -134,8 +135,21 @@ token. Bug Hunter stores both and refreshes silently. If you prefer
 non-expiring tokens, untick **Expire user authorization tokens** in the OAuth
 App settings.
 
-Set `ALLOWED_GITHUB_LOGINS=you,teammate` on any publicly reachable instance.
-Without it, any GitHub user can sign in and spend your model credits.
+Set `ALLOWED_GITHUB_LOGINS=you,teammate`. Sign-in is closed by default: with an
+empty list nobody can sign in, and the server prints a warning at startup. To let
+any GitHub account sign in and connect its own repos, set
+`ALLOW_ANY_GITHUB_LOGIN=true` — those accounts spend your model key, so also set
+`MONTHLY_COST_CAP_USD` (with `DATABASE_URL`, so the month's total survives
+restarts). `SESSION_SECRET` is required whenever login is enabled.
+
+Repos without a connected user are only hunted with `GITHUB_TOKEN` if that account
+owns them or they match `OPERATOR_REPOS` (comma-separated `owner/name` or
+`owner/*`). List your organisation's repos there if the token belongs to you but
+the repos belong to an org.
+
+`/dashboard` is private: open it signed in, or with the shared secret as an HTTP
+Basic password (any user name). `PUBLIC_DASHBOARD=true` makes it public again —
+only do that for a demo instance with nothing private on it.
 
 The OAuth App needs the `read:user` and `repo` scopes. `repo` is required because
 `/api/connect` creates repository webhooks, and GitHub scopes webhook management
@@ -148,7 +162,8 @@ App mode gives a one-click install flow instead of a pasted token.
 1. Create a GitHub App with:
    - **Permissions:** Pull requests read & write, Issues read & write, Commit
      statuses read & write, Contents read, Metadata read
-   - **Events:** Pull request, Issue comment, Installation
+   - **Events:** Pull request, Issue comment, Pull request review comment,
+     Installation
    - **Setup URL:** `https://your-instance/summoned`
 2. Set `GITHUB_MODE=app`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, and either
    `GITHUB_PRIVATE_KEY_PATH` or inline `GITHUB_PRIVATE_KEY`.

@@ -30,13 +30,17 @@ const html = readFileSync(new URL("../src/render/landing.html", import.meta.url)
   .replaceAll('href="#connect"', `href="${connectUrl}"`)
   .replaceAll('href="#repo"', `href="${repoUrl}"`)
   // App-only pages: point at the hosted instance, or drop the link when there
-  // is no server to serve them.
-  .replaceAll('href="/privacy"', appUrl ? `href="${appUrl}/privacy"` : "/privacy")
+  // is no server to serve them. (This used to replace the attribute with a bare
+  // "/privacy", producing `<a /privacy>`.)
+  .replace(
+    /<a href="\/privacy"[^>]*>[\s\S]*?<\/a>/g,
+    (link) => (appUrl ? link.replace('href="/privacy"', `href="${appUrl}/privacy"`) : ""),
+  )
+  // Analytics: post to the hosted instance, or drop the beacon target entirely —
+  // GitHub Pages has no /api/analytics/collect, so it only produced errors.
   .replace(
     '<meta name="bh-analytics" content="/api/analytics/collect">',
-    appUrl
-      ? `<meta name="bh-analytics" content="${appUrl}/api/analytics/collect">`
-      : '<meta name="bh-analytics" content="/api/analytics/collect">',
+    appUrl ? `<meta name="bh-analytics" content="${appUrl}/api/analytics/collect">` : "",
   )
   .replace(
     /<a href="\/dashboard" data-nav="dashboard">[\s\S]*?<\/a>/,

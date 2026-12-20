@@ -5,6 +5,7 @@
 // injected into later reviews as an untrusted REVIEWER CORRECTIONS block, so the
 // same false positive stops coming back. Everything here is pure: no store, no
 // network, no env — the server owns persistence.
+import { commandText } from "./github/webhooks";
 
 export interface Learning {
   id: string;
@@ -101,7 +102,10 @@ function escapeRegExp(s: string): string {
  * existing hunt/seance/spellbook parser can take it).
  */
 export function parseLearningCommand(body: string, handle: string): LearningCommand {
-  const mention = new RegExp(`@${escapeRegExp(handle)}\\b`, "i");
+  // Ignore code spans, fences and quotes: the bot's own help text lists
+  // `@bughunter wrong: <why>` and must never be stored as a lesson.
+  body = commandText(body);
+  const mention = new RegExp(`@${escapeRegExp(handle)}(?![\\w-])`, "i");
   const m = body.match(mention);
   if (!m) return { kind: "none" };
   const after = body.slice((m.index ?? 0) + m[0].length).trim();

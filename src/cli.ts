@@ -18,19 +18,31 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAnthropic } from "@ai-sdk/anthropic";
-import { createGoogleGenerativeAI } from "@ai-sdk/google";
-import { createOpenAI } from "@ai-sdk/openai";
 import type { LanguageModel } from "ai";
 import { annotateDiff } from "./diff/annotate";
 import { parsePatch } from "./diff/parse";
 import { planBudget, trimContext } from "./hunt/budget";
 import { filterFiles } from "./hunt/filters";
+import {
+  assembleRules,
+  BUGHUNTER_MAX,
+  fileContextParts,
+  MAX_CONTEXT_FILES,
+  REPO_RULE_FILES,
+  REPO_RULES_MAX,
+} from "./hunt/context-core";
 import { runHunt, type HuntDeps, type HuntResult } from "./hunt/pipeline";
 import { formatLintFindings, runLinters } from "./lint";
 import { costOf, formatUsd } from "./cost";
-import { resolveModelConfig, type LlmProvider, type ModelConfig, type ModelEnv } from "./llm/config";
+import {
+  resolveModelConfig,
+  supportsNativeStructuredOutput,
+  type LlmProvider,
+  type ModelConfig,
+  type ModelEnv,
+} from "./llm/config";
 import { generateStructured } from "./llm/structured";
+import { modelFromConfig } from "./llm/factory";
 import { loadAllPrompts } from "./prompts";
 import { scrubSecrets } from "./security";
 import { ReviewOutput, SeanceOutput, Verdict, type ChangedFile, type KeptFinding } from "./types";
@@ -466,54 +478,27 @@ export function parseUnifiedDiff(raw: string): ChangedFile[] {
 // Mirrors src/hunt/context.ts. Those constants can't be imported here because
 // that module pulls in the GitHub client, which imports src/env.ts (server-only
 // vars, process.exit on failure).
-const RULE_FILES = [".bughunter.md", "AGENTS.md", "CLAUDE.md", ".cursorrules"] as const;
-const BUGHUNTER_MAX = 2000;
-const REPO_RULES_MAX = 6000;
-
-const MAX_CONTEXT_FILES = 12;
-const FULL_FILE_LINES = 400;
-const CONTEXT_WINDOW = 40;
-
 /**
  * Repo rules from the working tree. Unlike the server (which reads the PR's
  * base branch), the CLI cannot know the base branch, so it reads what is on
  * disk. `--rules` replaces the automatic lookup with a single file.
  */
 export function readLocalRules(root: string, explicitPath?: string | null): string {
-  const read = (path: string): string =>
-    readFileSync(resolve(root, path), "utf8").slice(0, BUGHUNTER_MAX);
-
   if (explicitPath) {
     const content = readFileSync(resolve(explicitPath), "utf8").slice(0, REPO_RULES_MAX);
     return content.trim() ? `### From ${explicitPath}\n${content}` : "(none)";
   }
-
-  const parts: string[] = [];
-  for (const path of RULE_FILES) {
+  const entries: Array<{ path: string; content: string }> = [];
+  for (const path of REPO_RULE_FILES) {
     if (!existsSync(resolve(root, path))) continue;
-    const capped = read(path);
-    if (!capped.trim()) continue;
-    parts.push(`### From ${path}\n${capped}`);
-    if (parts.join("\n\n").length >= REPO_RULES_MAX) break;
+    entries.push({ path, content: readFileSync(resolve(root, path), "utf8") });
   }
-  const out = parts.join("\n\n").slice(0, REPO_RULES_MAX);
-  return out.trim() ? out : "(none)";
-}
-
-function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
-  const sorted = ranges.filter(([s, e]) => s <= e).sort((a, b) => a[0] - b[0]);
-  const out: Array<[number, number]> = [];
-  for (const [s, e] of sorted) {
-    const last = out[out.length - 1];
-    if (last && s <= last[1] + 1) last[1] = Math.max(last[1], e);
-    else out.push([s, e]);
-  }
-  return out;
+  return assembleRules(entries);
 }
 
 /**
  * Read context from the working tree: whole small files, hunk windows for large
- * ones. Approximates the server's buildContext without any GitHub calls.
+ * ones. Same shaping as the server's buildContext (shared context-core).
  */
 export function buildLocalContext(root: string, files: ChangedFile[]): string {
   const rootAbs = resolve(root);
@@ -529,29 +514,7 @@ export function buildLocalContext(root: string, files: ChangedFile[]): string {
     } catch {
       continue; // deleted file
     }
-
-    const lines = content.split("\n");
-    if (lines.length <= FULL_FILE_LINES) {
-      parts.push(`### [file] ${file.filename}\n${content}`);
-      continue;
-    }
-
-    const ranges = mergeRanges(
-      file.hunks.map((hunk) => {
-        let end = hunk.newStart;
-        for (const line of hunk.lines) {
-          if (line.newLine !== undefined && line.newLine > end) end = line.newLine;
-        }
-        return [Math.max(1, hunk.newStart - CONTEXT_WINDOW), end + CONTEXT_WINDOW] as [number, number];
-      }),
-    );
-    for (const [start, end] of ranges) {
-      const slice = lines
-        .slice(start - 1, end)
-        .map((line, i) => `${start + i}: ${line}`)
-        .join("\n");
-      parts.push(`### [file] ${file.filename} (lines ${start}-${end})\n${slice}`);
-    }
+    parts.push(...fileContextParts(file.filename, content, file.hunks));
   }
 
   return parts.join("\n\n");
@@ -703,32 +666,7 @@ export function buildModelEnv(
  * here: it imports src/env.ts, which exits on missing server-only vars.
  */
 function createModel(cfg: ModelConfig, sessionId: string): LanguageModel {
-  switch (cfg.provider) {
-    case "google":
-      return createGoogleGenerativeAI({ apiKey: cfg.apiKey })(cfg.model);
-    case "anthropic":
-      return createAnthropic({ apiKey: cfg.apiKey })(cfg.model);
-    case "openai":
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseUrl || undefined })(cfg.model);
-    case "openrouter":
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseUrl })(cfg.model);
-    case "opencode":
-      return createOpenAI({
-        apiKey: cfg.apiKey,
-        baseURL: cfg.baseUrl,
-        headers: {
-          // Required by the Go endpoint (400 MissingSessionID otherwise).
-          "x-opencode-session": sessionId,
-          "user-agent": "bug-hunter/1.0",
-        },
-      })(cfg.model);
-    case "deepseek":
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseUrl })(cfg.model);
-    case "ollama":
-      return createOpenAI({ apiKey: cfg.apiKey || "ollama", baseURL: cfg.baseUrl })(cfg.model);
-    case "openai-compatible":
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseUrl })(cfg.model);
-  }
+  return modelFromConfig(cfg, sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +877,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "review",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     verify: ({ system, user }) =>
@@ -948,6 +887,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "verify",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
     seance: ({ system, user }) =>
@@ -957,6 +897,7 @@ async function runReview(cmd: Extract<Command, { kind: "review" }>): Promise<num
         system,
         prompt: user,
         label: "seance",
+        nativeStructuredOutput: supportsNativeStructuredOutput(modelEnvValue.LLM_PROVIDER),
         onUsage: addUsage,
       }),
   };

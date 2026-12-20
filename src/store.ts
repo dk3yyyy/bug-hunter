@@ -151,9 +151,13 @@ class MemoryHuntStore implements HuntStore {
   }
 }
 
+/** Page views older than this are deleted (the summary looks back at most 90 days). */
+export const PAGEVIEW_RETENTION_DAYS = 90;
+
 class PgHuntStore implements HuntStore {
   private readonly pool: Pool;
   private ready: Promise<void> | null = null;
+  private pageviewInserts = 0;
 
   constructor(connectionString: string) {
     this.pool = new Pool({ connectionString, max: 5 });
@@ -367,6 +371,13 @@ class PgHuntStore implements HuntStore {
   async recordPageview(path: string, at = new Date().toISOString()): Promise<void> {
     await this.ensure();
     await this.pool.query("INSERT INTO pageviews (path, created_at) VALUES ($1, $2)", [path, at]);
+    // Retention: the table used to grow forever. Prune every 200 inserts.
+    this.pageviewInserts += 1;
+    if (this.pageviewInserts % 200 === 1) {
+      await this.pool
+        .query(`DELETE FROM pageviews WHERE created_at < now() - interval '${PAGEVIEW_RETENTION_DAYS} days'`)
+        .catch(() => undefined);
+    }
   }
 
   async pageviewSummary(sinceIso: string): Promise<{ total: number; top: Array<{ path: string; count: number }> }> {

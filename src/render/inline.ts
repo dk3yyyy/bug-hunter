@@ -5,7 +5,7 @@ import type { KeptFinding } from "../types";
 import { loadVoice } from "../voice";
 import { fillTemplate } from "../prompts";
 import { CATEGORY_ICON, categoryLabel, FINDING_MARKER_PREFIX, severityBadge } from "./theme";
-import { escapeHtml, langFromPath, sanitizeFixCode } from "./seance";
+import { escapeHtml, fenceFor, fixCodeFits, langFromPath, sanitizeFixCode } from "./seance";
 
 export function renderInline(f: KeptFinding): string {
   const v = loadVoice();
@@ -25,19 +25,25 @@ export function renderInline(f: KeptFinding): string {
   lines.push(escapeHtml(f.explanation));
 
   const fixCode = f.fix_code ? sanitizeFixCode(f.fix_code) : null;
-  const suggestion = f.fix_kind === "suggestion" && f.fix_ok && !!fixCode;
+  // A one-click suggestion commits exactly what is inside the fence, so it is
+  // only offered for a verified fix that fits whole (never a truncated one).
+  const suggestion =
+    f.fix_kind === "suggestion" && f.fix_ok && !!f.fix_code && fixCodeFits(f.fix_code);
   if (suggestion && fixCode) {
+    const fence = fenceFor(fixCode);
     lines.push("");
-    lines.push("```suggestion");
+    lines.push(fence + "suggestion");
     lines.push(fixCode);
-    lines.push("```");
+    lines.push(fence);
   } else if (fixCode) {
+    const fence = fenceFor(fixCode);
     lines.push("");
     lines.push(`**${v.inline.fix_label}**`);
     lines.push("");
-    lines.push("```" + langFromPath(f.file));
+    lines.push(fence + langFromPath(f.file));
     lines.push(fixCode);
-    lines.push("```");
+    lines.push(fence);
+    if (f.fix_code && !fixCodeFits(f.fix_code)) lines.push("<sub>(fix truncated)</sub>");
   }
 
   lines.push("");

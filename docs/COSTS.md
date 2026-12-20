@@ -72,9 +72,13 @@ are rough: treat any estimate as a guide, not an invoice.
   to their family.
 - `openrouter`, `opencode`, and `openai-compatible` mirror **all** families,
   because those endpoints can route any of the models above.
-- Anything else is unknown and unpriced (`null`); it contributes tokens to the
-  dashboard but no dollars. Provider-specific ids such as `deepseek-v4-pro`
-  currently have no public list price here.
+- Anything else is unknown. For the monthly cap it is charged at a conservative
+  fallback of $3 / $15 per 1M input/output tokens (`FALLBACK_PRICE` in
+  `src/cost.ts`) and shown with a `~` on the dashboard — treating it as free used
+  to switch the cap off. Set `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M`
+  to use your real price (for example for `deepseek-v4-pro`).
+- Tokens from failed and repaired calls are counted, and cache-read tokens are
+  billed at the cache rate when the provider reports them.
 
 ## Caveats
 

@@ -5,7 +5,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 process.env.PORT = "3999";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
-process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
 process.env.GITHUB_TOKEN = "test-token";
 process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 process.env.LANDING_REPO_URL = "https://github.com/dk3yyyy/bug-hunter";

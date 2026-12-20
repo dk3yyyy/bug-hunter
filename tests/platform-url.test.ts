@@ -7,7 +7,7 @@ function baseEnv(): void {
   process.env.PORT = "3999";
   process.env.GITHUB_MODE = "pat";
   process.env.GITHUB_TOKEN = "test-token";
-  process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+  process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
   process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
   process.env.LLM_PROVIDER = "google";
   process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";

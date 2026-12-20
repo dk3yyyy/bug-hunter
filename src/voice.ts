@@ -76,6 +76,12 @@ export const Voice = z.object({
       .default(
         "> 🌫️ **The verifier was lost in the fog.** These findings were not double-checked, so treat them with care. No one-click fixes were offered.",
       ),
+    // Shown when the verifier call succeeded but skipped some findings.
+    verifier_partial: z
+      .string()
+      .default(
+        "> 🌫️ **{{count}} finding(s) slipped past the verifier.** They were not double-checked, so treat them with care. No one-click fixes were offered for them.",
+      ),
     finding_heading: z.string(),
     location_line: z.string(),
     fix_label: z.string(),

@@ -6,7 +6,7 @@ import type {
   SeanceOutputT,
 } from "../src/types";
 import { computeHaunting } from "../src/render/theme";
-import { escapeHtml, langFromPath, renderSeance, sanitizeFixCode } from "../src/render/seance";
+import { escapeHtml, fenceFor, langFromPath, renderSeance, sanitizeFixCode } from "../src/render/seance";
 import { renderInline } from "../src/render/inline";
 import { hauntingToStatus } from "../src/render/status";
 
@@ -72,10 +72,18 @@ describe("escapeHtml", () => {
 });
 
 describe("sanitizeFixCode", () => {
-  it("neutralizes fence closers so fix text cannot break out of code blocks", () => {
-    const out = sanitizeFixCode("const x = 1;\n```\n[Evil](https://evil.example)\n```");
-    expect(out).not.toContain("```");
-    expect(out).toContain("[Evil](https://evil.example)");
+  it("keeps code byte-for-byte; the fence is lengthened instead of mangling the code", () => {
+    const code = "const x = 1;\n```\n[Evil](https://evil.example)\n```";
+    const out = sanitizeFixCode(code);
+    expect(out).toBe(code);
+    // A fence longer than any backtick run cannot be closed from inside.
+    const fence = fenceFor(out);
+    expect(fence).toBe("````");
+    expect(out.includes(fence)).toBe(false);
+  });
+
+  it("uses a plain triple fence for ordinary code", () => {
+    expect(fenceFor("const a = `x`;")).toBe("```");
   });
 
   it("caps fix length", () => {

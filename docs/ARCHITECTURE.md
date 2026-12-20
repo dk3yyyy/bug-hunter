@@ -46,13 +46,21 @@ them.
 | GitHub webhook | `POST /webhooks/github` | HMAC signature (`GITHUB_WEBHOOK_SECRET`) |
 | Manual hunt | `POST /api/hunt` | GitHub session cookie or `X-BugHunter-Secret`; `"async": true` returns a hunt id immediately |
 | Connect a repo | `POST /api/connect` | GitHub session cookie or `X-BugHunter-Secret` |
-| Browser pages | `/`, `/connect`, `/dashboard`, `/summoned` | none |
+| Public pages | `/`, `/connect`, `/privacy`, `/summoned` (repo list hidden) | none |
+| Private pages | `/dashboard` | session or shared secret (header or HTTP Basic), unless `PUBLIC_DASHBOARD=true` |
 | OAuth login | `/auth/github` → `/auth/github/callback` | OAuth state cookie |
 | Health | `/health` | none |
 
-The server verifies webhook signatures before parsing a payload, rejects
-duplicate `x-github-delivery` ids with a bounded set, and ignores events sent by
-bots or by Bug Hunter itself (identified by a hidden marker in its own comments).
+The server verifies webhook signatures before parsing a payload (a bad signature
+is `401`; a handler error is `500` and the delivery id is forgotten so GitHub's
+redelivery runs again), rejects duplicate `x-github-delivery` ids with a bounded
+set, and ignores events sent by bots or by Bug Hunter itself. Every comment the bot
+writes carries a hidden marker (`<!-- bughunter:reply -->`, `:seance`, `:f=`), and
+command parsing ignores inline code, fenced code, quotes and HTML comments — in PAT
+mode the bot posts as a normal user, so this is what stops it answering itself.
+Its own report and inline comments are additionally recognised by author login,
+so a commenter cannot spoof the markers. Comment commands run on a separate queue
+off the webhook request, so replies never wait behind a two-minute hunt.
 Dependabot and renovate PRs are skipped, as are drafts and closed PRs.
 
 Work is serialised through `p-queue` with concurrency 2. A per-PR lock prevents
@@ -157,16 +165,26 @@ Three credentials are deliberately separate.
 
 `GITHUB_OAUTH_CLIENT_ID` and `GITHUB_OAUTH_CLIENT_SECRET` enable "Connect with
 GitHub". The OAuth App uses `read:user` and `repo` scopes. The session cookie is
-sealed with `SESSION_SECRET` (or a key derived from `N8N_SHARED_SECRET`), and
-OAuth access tokens are refreshed silently when GitHub issues expiring tokens.
-`ALLOWED_GITHUB_LOGINS` is an optional allowlist that should be set on any
-publicly reachable instance.
+sealed with `SESSION_SECRET` (required when login is enabled), and OAuth access
+tokens are refreshed silently when GitHub issues expiring tokens.
+
+Sign-in fails closed: `ALLOWED_GITHUB_LOGINS` lists who may sign in and is checked
+on every request. An empty list admits nobody unless `ALLOW_ANY_GITHUB_LOGIN=true`.
+Allowlisted logins (and shared-secret callers) are **operators** and see every
+repo, spend and traffic. Anyone admitted only by `ALLOW_ANY_GITHUB_LOGIN` is a
+**tenant**: hunts, learnings and the dashboard are filtered to repos their own
+GitHub token can read (write access is required to delete learnings, and to hunt
+in App mode); permission checks are cached for five minutes.
 
 ### Machine access
 
 `N8N_SHARED_SECRET` guards `POST /api/hunt`, `POST /api/connect`, the hunt JSON
-endpoints, and the outgoing n8n webhook. Comparison is constant-time over SHA-256
-hashes. This path is intended for scripts and automation.
+endpoints, and the outgoing n8n webhook. It is accepted from the
+`X-BugHunter-Secret` header or as an HTTP Basic password (so a browser can open
+`/dashboard` on a deployment without GitHub login). Comparison is constant-time
+over SHA-256 hashes. The server refuses to boot with a placeholder value from the
+docs or one shorter than 16 characters (the same applies to
+`GITHUB_WEBHOOK_SECRET` and `SESSION_SECRET`).
 
 ### Whose token posts the review
 
@@ -175,7 +193,14 @@ in `src/tenancy.ts`, sealed with the session key. Later webhook hunts for that r
 use the user's token, so GitHub enforces their permissions and the review is
 attributed to them. The mapping lives in the hunt store: Postgres when
 `DATABASE_URL` is set (sealed with AES-256-GCM, never plaintext), in memory
-otherwise. Without a mapping, a repo falls back to the server token.
+otherwise. A mapping expires after 180 days without use; every hunt slides it
+forward.
+
+Without a mapping, the server token is used **only** for the operator's own repos:
+those owned by the `GITHUB_TOKEN` account, plus anything matching `OPERATOR_REPOS`
+(`owner/name` or `owner/*`). Any other repo is skipped and logged. Falling back for
+every repo used to let a stranger's public repo — connected once, then lost on a
+restart or expiry — be reviewed as the operator, on the operator's model bill.
 
 ## State
 
@@ -200,15 +225,16 @@ With `DATABASE_URL`, `src/store.ts` creates the `hunts`, `repo_connections`,
 store the full record as JSONB plus a `finished_at` timestamp. Without it, the same
 interface is backed by bounded in-memory maps.
 
-A restart always clears rate-limit windows and repo-user mappings, so reconnecting
-repos restores correct attribution. Hunt history survives a restart only when
+A restart always clears rate-limit windows; without `DATABASE_URL` it also clears
+repo-user mappings, and those repos are then skipped (unless they are operator
+repos) until their owner reconnects them. Hunt history survives a restart only when
 `DATABASE_URL` is set; the in-memory fallback does not.
 
 ## Deployment
 
-The production image is `node:22-slim` running `npx tsx src/server.ts`. The
-`Dockerfile` installs dev dependencies because `tsx` and TypeScript are used at
-runtime.
+The production image is `node:22-slim` running `node --import tsx src/server.ts`
+as the unprivileged `node` user. `tsx` is a runtime dependency, so the image is
+built with `npm ci --omit=dev` and carries no test tooling.
 
 - **Docker:** build and run with environment variables.
 - **Render:** `render.yaml` creates a Docker web service, generates the webhook

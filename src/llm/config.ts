@@ -110,3 +110,14 @@ export function providerDisplayName(p: LlmProvider): string {
       return "AI";
   }
 }
+
+/**
+ * Providers whose SDK correctly translates a JSON Schema into native structured
+ * output. OpenAI-compatible endpoints are prompted for JSON instead: AI SDK 7's
+ * chat model sends `response_format: {type: "json_schema", strict: true}` for
+ * Output.object, and DeepSeek (and other compatible servers) only accept
+ * `text` or `json_object`, so every structured call would 400.
+ */
+export function supportsNativeStructuredOutput(p: LlmProvider): boolean {
+  return p === "google" || p === "openai" || p === "anthropic";
+}

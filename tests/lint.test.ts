@@ -298,6 +298,7 @@ describe("runLinters — eslint", () => {
         "--format",
         "json",
         "--no-error-on-unmatched-pattern",
+        "--",
         "src/app.ts",
       ]);
     } finally {
@@ -404,5 +405,17 @@ describe("tools helpers", () => {
     );
     expect(parsed).toHaveLength(1);
     expect(parsed[0]).toMatchObject({ line: 2, severity: "medium", ruleId: "r" });
+  });
+});
+
+describe("pathArgs", () => {
+  it("ends option parsing so a file named like a flag stays a file", async () => {
+    const { pathArgs } = await import("../src/lint/index");
+    expect(pathArgs(["src/a.ts", "--output=/etc/passwd", "-c"])).toEqual([
+      "--",
+      "src/a.ts",
+      "./--output=/etc/passwd",
+      "./-c",
+    ]);
   });
 });

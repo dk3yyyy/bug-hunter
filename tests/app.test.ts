@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // env.ts validates + exits at import time, so set required env before importing app.ts.
 vi.hoisted(() => {
   process.env.GOOGLE_GENERATIVE_AI_API_KEY = "test-key";
-  process.env.GITHUB_WEBHOOK_SECRET = "test-secret";
+  process.env.GITHUB_WEBHOOK_SECRET = "test-webhook-secret-0123";
   process.env.GITHUB_TOKEN = "test-token";
   process.env.N8N_SHARED_SECRET = "this-is-a-long-secret-123";
 });
