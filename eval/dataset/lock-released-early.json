@@ -1,0 +1,15 @@
+{
+  "id": "lock-released-early",
+  "name": "Refactor balance update to manage its own lock handle",
+  "diff": "diff --git a/src/ledger/balance.ts b/src/ledger/balance.ts\nindex 3c1d8e2..9a7b4f0 100644\n--- a/src/ledger/balance.ts\n+++ b/src/ledger/balance.ts\n@@ -1,11 +1,12 @@\n-import { withLock } from \"./locks\";\n+import { acquireLock } from \"./locks\";\n import type { Tx } from \"./tx\";\n \n export async function updateBalance(\n   accountId: string,\n   apply: (tx: Tx) => Promise<void>,\n ): Promise<void> {\n-  await withLock(`account:${accountId}`, async (tx) => {\n-    await apply(tx);\n-  });\n+  const lock = await acquireLock(`account:${accountId}`);\n+  const work = apply(lock.tx);\n+  lock.release();\n+  await work;\n }\n",
+  "golden": [
+    {
+      "file": "src/ledger/balance.ts",
+      "line": 10,
+      "severity": "high",
+      "title": "Account lock released before the update finishes",
+      "category": "concurrency"
+    }
+  ],
+  "clean": false
+}

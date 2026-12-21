@@ -320,9 +320,10 @@ timeout. Without `async`, the request waits and returns the finished record.
 - **Not an oracle.** The verifier removes some false alarms; it does not make the
   remaining findings true. Confidence is the model's own estimate, not a
   calibrated probability.
-- **No accuracy claim.** The [eval harness](docs/EVAL.md) scores a small,
-  hand-authored fixture set so regressions are visible; it is not a labelled
-  benchmark and its precision/recall numbers do not transfer to your codebase.
+- **Seeded fixtures, not a benchmark.** The [eval harness](docs/EVAL.md) scores
+  30 hand-authored fixtures; the latest live run scored precision and recall
+  0.885 (one run on a free routed model). Those numbers show regressions on
+  this fixture set. They do not transfer to your codebase.
 - **Cost and latency scale with the diff.** A hunt normally makes three model
   calls. Large diffs are trimmed by a token budget before they reach the model.
 - **It writes to your pull request.** Treat it as a collaborator with pull-request,

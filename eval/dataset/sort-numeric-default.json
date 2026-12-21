@@ -1,0 +1,15 @@
+{
+  "id": "sort-numeric-default",
+  "name": "Sort player scores before rendering the leaderboard",
+  "diff": "diff --git a/src/reports/leaderboard.ts b/src/reports/leaderboard.ts\nindex 4a1c9d2..8e3f7b1 100644\n--- a/src/reports/leaderboard.ts\n+++ b/src/reports/leaderboard.ts\n@@ -1,3 +1,3 @@\n export function rankScores(scores: number[]): number[] {\n-  return scores.slice();\n+  return scores.slice().sort();\n }\n",
+  "golden": [
+    {
+      "file": "src/reports/leaderboard.ts",
+      "line": 2,
+      "severity": "medium",
+      "title": "Array.sort() without a comparator sorts numbers as strings",
+      "category": "bug"
+    }
+  ],
+  "clean": false
+}

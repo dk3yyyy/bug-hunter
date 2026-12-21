@@ -1,0 +1,15 @@
+{
+  "id": "replace-first-only",
+  "name": "Replace newlines in log messages before writing them",
+  "diff": "diff --git a/src/log/flatten.ts b/src/log/flatten.ts\nindex 2b7d4e1..9f0a3c5 100644\n--- a/src/log/flatten.ts\n+++ b/src/log/flatten.ts\n@@ -1,3 +1,3 @@\n export function flattenMessage(message: string): string {\n-  return message;\n+  return message.replace(\"\\n\", \" \");\n }\n",
+  "golden": [
+    {
+      "file": "src/log/flatten.ts",
+      "line": 2,
+      "severity": "medium",
+      "title": "replace() only replaces the first newline, leaving the rest intact",
+      "category": "bug"
+    }
+  ],
+  "clean": false
+}

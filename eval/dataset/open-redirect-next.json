@@ -1,0 +1,15 @@
+{
+  "id": "open-redirect-next",
+  "name": "Preserve the post-login redirect target from the query string",
+  "diff": "diff --git a/src/auth/login.ts b/src/auth/login.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/src/auth/login.ts\n+++ b/src/auth/login.ts\n@@ -1,12 +1,13 @@\n import type { Request, Response } from \"express\";\n import { verifyCredentials } from \"./verify\";\n \n export async function login(req: Request, res: Response): Promise<void> {\n   const { email, password } = req.body;\n   const user = await verifyCredentials(email, password);\n   if (!user) {\n     res.status(401).json({ error: \"invalid credentials\" });\n     return;\n   }\n-  res.redirect(\"/dashboard\");\n+  const next = String(req.query.next ?? \"/dashboard\");\n+  res.redirect(next);\n }\n",
+  "golden": [
+    {
+      "file": "src/auth/login.ts",
+      "line": 12,
+      "severity": "high",
+      "title": "Open redirect via unvalidated next query parameter",
+      "category": "security"
+    }
+  ],
+  "clean": false
+}

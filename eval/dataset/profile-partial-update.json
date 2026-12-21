@@ -1,0 +1,22 @@
+{
+  "id": "profile-partial-update",
+  "name": "Support partial profile updates",
+  "diff": "diff --git a/src/users/profile.ts b/src/users/profile.ts\nindex 5b1d0c2..8e4f7a1 100644\n--- a/src/users/profile.ts\n+++ b/src/users/profile.ts\n@@ -1,14 +1,20 @@\n import { profiles } from \"../db\";\n-import { isValidEmail } from \"./validation\";\n \n export interface Profile {\n   id: string;\n   name: string;\n   email: string;\n   timezone: string;\n   avatarUrl: string;\n }\n \n-export async function updateProfile(id: string, profile: Profile): Promise<Profile> {\n-  return profiles.put(id, profile);\n-}\n+export async function updateProfile(id: string, patch: Partial<Profile>): Promise<Profile> {\n+  const current = await profiles.get(id);\n+  if (!current) {\n+    throw new Error(`profile not found: ${id}`);\n+  }\n+\n+  const next = { ...patch, id } as Profile;\n+  await profiles.put(id, next);\n+  return current;\n+}\n",
+  "golden": [
+    {
+      "file": "src/users/profile.ts",
+      "line": 17,
+      "severity": "high",
+      "title": "Partial update drops every field not present in the patch",
+      "category": "data-integrity"
+    },
+    {
+      "file": "src/users/profile.ts",
+      "line": 19,
+      "severity": "medium",
+      "title": "updateProfile returns the stale pre-update record instead of the saved one",
+      "category": "data-integrity"
+    }
+  ],
+  "clean": false
+}

@@ -1,0 +1,7 @@
+{
+  "id": "clean-query-string-builder",
+  "name": "Add a query-string builder for the search API client",
+  "diff": "diff --git a/src/http/query.ts b/src/http/query.ts\nnew file mode 100644\nindex 0000000..5c1e2ab 100644\n--- /dev/null\n+++ b/src/http/query.ts\n@@ -0,0 +1,9 @@\n+export function buildQuery(params: Record<string, string | number | boolean>): string {\n+  const search = new URLSearchParams();\n+  for (const [key, value] of Object.entries(params)) {\n+    if (value === \"\") continue;\n+    search.set(key, String(value));\n+  }\n+  const query = search.toString();\n+  return query ? `?${query}` : \"\";\n+}\n",
+  "golden": [],
+  "clean": true
+}

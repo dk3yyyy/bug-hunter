@@ -1,0 +1,15 @@
+{
+  "id": "swallowed-refund-error",
+  "name": "Return a friendly result when a refund call fails",
+  "diff": "diff --git a/src/payments/refund.ts b/src/payments/refund.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/src/payments/refund.ts\n+++ b/src/payments/refund.ts\n@@ -1,15 +1,16 @@\n import { gateway } from \"./gateway\";\n \n export interface RefundResult {\n   ok: boolean;\n   refundId: string | null;\n }\n \n export async function refundPayment(paymentId: string, amount: number): Promise<RefundResult> {\n   try {\n     const refund = await gateway.refund(paymentId, amount);\n     return { ok: true, refundId: refund.id };\n   } catch (err) {\n-    throw err;\n+    console.error(\"refund failed\", err);\n+    return { ok: true, refundId: null };\n   }\n }\n",
+  "golden": [
+    {
+      "file": "src/payments/refund.ts",
+      "line": 14,
+      "severity": "high",
+      "title": "Catch block reports success after the refund call fails",
+      "category": "error-handling"
+    }
+  ],
+  "clean": false
+}

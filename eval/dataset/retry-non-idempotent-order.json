@@ -1,0 +1,15 @@
+{
+  "id": "retry-non-idempotent-order",
+  "name": "Retry order creation a few times on failure",
+  "diff": "diff --git a/src/orders/create.ts b/src/orders/create.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/src/orders/create.ts\n+++ b/src/orders/create.ts\n@@ -1,5 +1,13 @@\n import { api } from \"./client\";\n \n export async function createOrder(order: NewOrder): Promise<Order> {\n-  return api.post(\"/orders\", order);\n+  let lastError: unknown;\n+  for (let attempt = 1; attempt <= 3; attempt++) {\n+    try {\n+      return await api.post(\"/orders\", order);\n+    } catch (err) {\n+      lastError = err;\n+    }\n+  }\n+  throw lastError;\n }\n",
+  "golden": [
+    {
+      "file": "src/orders/create.ts",
+      "line": 7,
+      "severity": "high",
+      "title": "Retries non-idempotent POST /orders without an idempotency key",
+      "category": "error-handling"
+    }
+  ],
+  "clean": false
+}

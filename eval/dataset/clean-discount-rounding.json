@@ -1,0 +1,7 @@
+{
+  "id": "clean-discount-rounding",
+  "name": "Round percentage discounts to whole cents",
+  "diff": "diff --git a/src/pricing/discount.ts b/src/pricing/discount.ts\nindex 6c3b9d5..a02e7f8 100644\n--- a/src/pricing/discount.ts\n+++ b/src/pricing/discount.ts\n@@ -1,10 +1,11 @@\n import type { LineItem } from \"./types\";\n \n export function applyDiscount(priceCents: number, percentOff: number): number {\n-  return priceCents - (priceCents * percentOff) / 100;\n+  const discountCents = Math.round((priceCents * percentOff) / 100);\n+  return priceCents - discountCents;\n }\n \n export function totalWithDiscount(items: LineItem[], percentOff: number): number {\n   const subtotalCents = items.reduce((sum, item) => sum + item.priceCents * item.quantity, 0);\n   return applyDiscount(subtotalCents, percentOff);\n }\n",
+  "golden": [],
+  "clean": true
+}

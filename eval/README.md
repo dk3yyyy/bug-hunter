@@ -6,8 +6,10 @@ different questions:
 - **Mock mode** — does the pipeline + scorer behave correctly end to end?
 - **Live mode** — how well does the configured model find the planted bugs?
 
-It is deliberately tiny (10 fixtures, 7 planted bugs). Treat it as a smoke
-test and a wiring check, not a statistically meaningful benchmark.
+It is deliberately small (30 fixtures, 26 planted bugs across 23 buggy cases
+and 7 clean ones). Treat it as a smoke test and a wiring check, not a
+statistically meaningful benchmark. The latest live run and its caveats are in
+`docs/EVAL.md`.
 
 ## Run it
 
@@ -185,7 +187,8 @@ Keep each diff under 60 lines.
 ```text
 eval/
   run.ts            runner, parser, mock provider, scorer, CLI
-  dataset/*.json    10 fixtures (3 clean, 7 with one planted bug each)
+  check.ts          fixture and golden-line validator (no model)
+  dataset/*.json    30 fixtures (7 clean, 23 buggy, 26 golden findings)
   README.md         this file
 docs/EVAL.md        runbook and metric reference
 ```

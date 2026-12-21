@@ -1,0 +1,15 @@
+{
+  "id": "validate-after-write",
+  "name": "Move display-name validation into the update service",
+  "diff": "diff --git a/src/users/profile.ts b/src/users/profile.ts\nindex 3c1d8e2..9a7b4f0 100644\n--- a/src/users/profile.ts\n+++ b/src/users/profile.ts\n@@ -3,8 +3,8 @@\n \n export async function updateDisplayName(userId: string, displayName: string): Promise<void> {\n   const trimmed = displayName.trim();\n+  await db.users.update(userId, { displayName: trimmed });\n   if (trimmed.length === 0 || trimmed.length > 50) {\n     throw new ValidationError(\"display name must be 1-50 characters\");\n   }\n-  await db.users.update(userId, { displayName: trimmed });\n }\n",
+  "golden": [
+    {
+      "file": "src/users/profile.ts",
+      "line": 6,
+      "severity": "high",
+      "title": "Invalid display name is persisted before validation runs",
+      "category": "data-integrity"
+    }
+  ],
+  "clean": false
+}

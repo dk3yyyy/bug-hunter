@@ -533,16 +533,21 @@ async function loadLiveRuntime(): Promise<() => HuntDeps> {
     throw new SetupError("--live needs LLM_BASE_URL when LLM_PROVIDER=openai-compatible.");
   }
 
-  const [{ getModel }, { generateStructured }] = await Promise.all([
-    import("../src/llm/models"),
-    import("../src/llm/structured"),
-  ]);
+  const [{ getModel }, { generateStructured }, { env }, { supportsNativeStructuredOutput }] =
+    await Promise.all([
+      import("../src/llm/models"),
+      import("../src/llm/structured"),
+      import("../src/env"),
+      import("../src/llm/config"),
+    ]);
 
   return () => {
     const sessionId = `bh-eval-${randomUUID()}`;
+    const call = { timeoutMs: env.LLM_TIMEOUT_MS, nativeStructuredOutput: supportsNativeStructuredOutput(env.LLM_PROVIDER) };
     return {
       review: ({ system, user }) =>
         generateStructured({
+          ...call,
           model: getModel("review", { sessionId }),
           schema: ReviewOutput,
           system,
@@ -551,6 +556,7 @@ async function loadLiveRuntime(): Promise<() => HuntDeps> {
         }),
       verify: ({ system, user }) =>
         generateStructured({
+          ...call,
           model: getModel("verify", { sessionId }),
           schema: Verdict,
           system,
@@ -559,6 +565,7 @@ async function loadLiveRuntime(): Promise<() => HuntDeps> {
         }),
       seance: ({ system, user }) =>
         generateStructured({
+          ...call,
           model: getModel("fast", { sessionId }),
           schema: SeanceOutput,
           system,
