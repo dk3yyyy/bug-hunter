@@ -1,0 +1,15 @@
+{
+  "id": "cents-float-truncation",
+  "name": "Add money helpers for checkout totals",
+  "diff": "diff --git a/src/payments/money.ts b/src/payments/money.ts\nnew file mode 100644\nindex 0000000..c4e1a2b\n--- /dev/null\n+++ b/src/payments/money.ts\n@@ -0,0 +1,9 @@\n+// Money helpers for the checkout flow.\n+\n+export function toCents(dollars: number): number {\n+  return Math.trunc(dollars * 100);\n+}\n+\n+export function lineTotalCents(unitPrice: number, quantity: number): number {\n+  return toCents(unitPrice) * quantity;\n+}\n",
+  "golden": [
+    {
+      "file": "src/payments/money.ts",
+      "line": 4,
+      "severity": "high",
+      "title": "toCents truncates float dollars, losing a cent (19.99 * 100 is 1998.9999)",
+      "category": "data-integrity"
+    }
+  ],
+  "clean": false
+}

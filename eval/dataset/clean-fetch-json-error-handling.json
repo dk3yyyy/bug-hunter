@@ -1,0 +1,7 @@
+{
+  "id": "clean-fetch-json-error-handling",
+  "name": "Surface non-2xx responses from fetchJson instead of parsing them",
+  "diff": "diff --git a/src/http/fetch-json.ts b/src/http/fetch-json.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/src/http/fetch-json.ts\n+++ b/src/http/fetch-json.ts\n@@ -1,4 +1,7 @@\n export async function fetchJson<T>(url: string): Promise<T> {\n   const res = await fetch(url);\n+  if (!res.ok) {\n+    throw new Error(`GET ${url} failed with ${res.status}`);\n+  }\n   return (await res.json()) as T;\n }\n",
+  "golden": [],
+  "clean": true
+}

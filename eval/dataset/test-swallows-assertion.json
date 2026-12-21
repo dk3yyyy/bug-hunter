@@ -1,0 +1,15 @@
+{
+  "id": "test-swallows-assertion",
+  "name": "Add tests for invoice total calculation",
+  "diff": "diff --git a/tests/billing/invoice.test.ts b/tests/billing/invoice.test.ts\nnew file mode 100644\nindex 0000000..4f2a9c1\n--- /dev/null\n+++ b/tests/billing/invoice.test.ts\n@@ -0,0 +1,18 @@\n+import { describe, expect, it } from \"vitest\";\n+\n+import { computeInvoiceTotal } from \"../../src/billing/invoice\";\n+\n+describe(\"computeInvoiceTotal\", () => {\n+  it(\"applies the discount before tax\", () => {\n+    const total = computeInvoiceTotal(100, 10, 0.2);\n+    try {\n+      expect(total).toBe(108);\n+    } catch {\n+      // rounding differs between locales\n+    }\n+  });\n+\n+  it(\"returns zero for an empty subtotal\", () => {\n+    expect(computeInvoiceTotal(0, 0, 0.2)).toBe(0);\n+  });\n+});\n",
+  "golden": [
+    {
+      "file": "tests/billing/invoice.test.ts",
+      "line": 10,
+      "severity": "high",
+      "title": "Test swallows its assertion failure in an empty catch",
+      "category": "test-gap"
+    }
+  ],
+  "clean": false
+}

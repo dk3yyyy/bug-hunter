@@ -1,0 +1,15 @@
+{
+  "id": "order-total-response-shape",
+  "name": "Carry currency alongside order totals",
+  "diff": "diff --git a/src/api/orders.ts b/src/api/orders.ts\nindex 2a7f5c1..9b3e6d4 100644\n--- a/src/api/orders.ts\n+++ b/src/api/orders.ts\n@@ -1,8 +1,9 @@\n import { orders } from \"../db\";\n import { orderTotal } from \"../orders/totals\";\n \n export async function getOrder(req: Request, res: Response) {\n   const order = await orders.find(req.params.id);\n   if (!order) return res.status(404).json({ error: \"not found\" });\n-  return res.json({ id: order.id, totalCents: orderTotal(order) });\n+  const money = orderTotal(order);\n+  return res.json({ id: order.id, totalCents: money });\n }\ndiff --git a/src/orders/totals.ts b/src/orders/totals.ts\nindex 4d8c2e0..f1a9b73 100644\n--- a/src/orders/totals.ts\n+++ b/src/orders/totals.ts\n@@ -1,5 +1,11 @@\n import type { Order } from \"./types\";\n \n-export function orderTotal(order: Order): number {\n-  return order.items.reduce((sum, item) => sum + item.priceCents * item.quantity, 0);\n-}\n+export interface Money {\n+  cents: number;\n+  currency: string;\n+}\n+\n+export function orderTotal(order: Order): Money {\n+  const cents = order.items.reduce((sum, item) => sum + item.priceCents * item.quantity, 0);\n+  return { cents, currency: order.currency };\n+}\n",
+  "golden": [
+    {
+      "file": "src/api/orders.ts",
+      "line": 8,
+      "severity": "high",
+      "title": "totalCents in the API response now serializes a Money object, not a number",
+      "category": "api-contract"
+    }
+  ],
+  "clean": false
+}

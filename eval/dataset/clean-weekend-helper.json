@@ -1,0 +1,7 @@
+{
+  "id": "clean-weekend-helper",
+  "name": "Extract the weekend day check and cover it with tests",
+  "diff": "diff --git a/src/utils/date.ts b/src/utils/date.ts\nindex 3c1d8e2..9a7b4f0 100644\n--- a/src/utils/date.ts\n+++ b/src/utils/date.ts\n@@ -1,4 +1,5 @@\n+const WEEKEND_DAYS = new Set([0, 6]);\n+\n export function isWeekend(date: Date): boolean {\n-  const day = date.getDay();\n-  return day === 0 || day === 6;\n+  return WEEKEND_DAYS.has(date.getDay());\n }\ndiff --git a/tests/utils/date.test.ts b/tests/utils/date.test.ts\nnew file mode 100644\nindex 0000000..4f2a9c1\n--- /dev/null\n+++ b/tests/utils/date.test.ts\n@@ -0,0 +1,17 @@\n+import { describe, expect, it } from \"vitest\";\n+\n+import { isWeekend } from \"../../src/utils/date\";\n+\n+describe(\"isWeekend\", () => {\n+  it(\"returns true for Saturday\", () => {\n+    expect(isWeekend(new Date(2024, 2, 9))).toBe(true);\n+  });\n+\n+  it(\"returns true for Sunday\", () => {\n+    expect(isWeekend(new Date(2024, 2, 10))).toBe(true);\n+  });\n+\n+  it(\"returns false for Monday\", () => {\n+    expect(isWeekend(new Date(2024, 2, 11))).toBe(false);\n+  });\n+});\n",
+  "golden": [],
+  "clean": true
+}

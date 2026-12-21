@@ -1,0 +1,22 @@
+{
+  "id": "share-route-traversal-xss",
+  "name": "Add a share route that renders a shared note page",
+  "diff": "diff --git a/src/routes/share.ts b/src/routes/share.ts\nnew file mode 100644\nindex 0000000..a1b2c3d\n--- /dev/null\n+++ b/src/routes/share.ts\n@@ -0,0 +1,13 @@\n+import path from \"node:path\";\n+import { readFile } from \"node:fs/promises\";\n+import { Router, type Request, type Response } from \"express\";\n+\n+const SHARE_DIR = path.resolve(process.cwd(), \"shares\");\n+\n+export const shareRouter = Router();\n+\n+shareRouter.get(\"/share/:token\", async (req: Request, res: Response) => {\n+  const file = path.join(SHARE_DIR, req.params.token);\n+  const note = await readFile(file, \"utf8\");\n+  res.type(\"html\").send(`<h1>${req.query.title}</h1><pre>${note}</pre>`);\n+});\n",
+  "golden": [
+    {
+      "file": "src/routes/share.ts",
+      "line": 10,
+      "severity": "critical",
+      "title": "Path traversal via unsanitized share token in path.join",
+      "category": "security"
+    },
+    {
+      "file": "src/routes/share.ts",
+      "line": 12,
+      "severity": "high",
+      "title": "HTML injection from unescaped title query parameter",
+      "category": "security"
+    }
+  ],
+  "clean": false
+}

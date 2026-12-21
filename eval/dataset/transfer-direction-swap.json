@@ -1,0 +1,15 @@
+{
+  "id": "transfer-direction-swap",
+  "name": "Add transfer helper for the ledger API",
+  "diff": "diff --git a/src/payments/transfer.ts b/src/payments/transfer.ts\nnew file mode 100644\nindex 0000000..e7c2d91\n--- /dev/null\n+++ b/src/payments/transfer.ts\n@@ -0,0 +1,21 @@\n+import { ledger } from \"./client\";\n+\n+export interface Transfer {\n+  id: string;\n+  sourceAccountId: string;\n+  destinationAccountId: string;\n+  amountCents: number;\n+}\n+\n+export async function transferBetween(\n+  fromAccountId: string,\n+  toAccountId: string,\n+  amountCents: number,\n+): Promise<Transfer> {\n+  const transfer = await ledger.post(\"/transfers\", {\n+    sourceAccountId: toAccountId,\n+    destinationAccountId: fromAccountId,\n+    amountCents,\n+  });\n+  return transfer;\n+}\n",
+  "golden": [
+    {
+      "file": "src/payments/transfer.ts",
+      "line": 16,
+      "severity": "critical",
+      "title": "Transfer source and destination are swapped in the ledger request",
+      "category": "api-contract"
+    }
+  ],
+  "clean": false
+}

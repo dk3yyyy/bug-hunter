@@ -1,0 +1,22 @@
+{
+  "id": "locked-delete-precedence",
+  "name": "Harden document delete permissions and revoke other sessions on password change",
+  "diff": "diff --git a/src/access/document.ts b/src/access/document.ts\nindex 6c2e8a0..1d9f4b7 100644\n--- a/src/access/document.ts\n+++ b/src/access/document.ts\n@@ -1,8 +1,8 @@\n import type { User, Document } from \"./types\";\n \n export function canDeleteDocument(user: User, doc: Document): boolean {\n   const isOwner = doc.ownerId === user.id;\n   const isAdmin = user.roles.includes(\"admin\");\n   const isLocked = doc.status === \"locked\";\n-  return isOwner || isAdmin;\n+  return isOwner || isAdmin && !isLocked;\n }\ndiff --git a/src/auth/session.ts b/src/auth/session.ts\nindex 9e4b1c3..3a7d5f2 100644\n--- a/src/auth/session.ts\n+++ b/src/auth/session.ts\n@@ -1,5 +1,10 @@\n import type { Session } from \"./types\";\n \n export function revokeOtherSessions(sessions: Session[], currentId: string): Session[] {\n-  return sessions;\n+  for (const session of sessions) {\n+    if (session.id !== currentId) {\n+      sessions.splice(sessions.indexOf(session), 1);\n+    }\n+  }\n+  return sessions;\n }\n",
+  "golden": [
+    {
+      "file": "src/access/document.ts",
+      "line": 7,
+      "severity": "high",
+      "title": "Operator precedence lets owners delete locked documents",
+      "category": "bug"
+    },
+    {
+      "file": "src/auth/session.ts",
+      "line": 6,
+      "severity": "medium",
+      "title": "Removing sessions with splice while iterating skips every other session",
+      "category": "bug"
+    }
+  ],
+  "clean": false
+}

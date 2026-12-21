@@ -1,0 +1,15 @@
+{
+  "id": "n-plus-one-order-summaries",
+  "name": "Include customer names in order summaries",
+  "diff": "diff --git a/src/reports/orders.ts b/src/reports/orders.ts\nindex 3c1d8e2..9a7b4f0 100644\n--- a/src/reports/orders.ts\n+++ b/src/reports/orders.ts\n@@ -1,6 +1,11 @@\n import { db } from \"../db\";\n \n export async function loadOrderSummaries(orderIds: string[]) {\n-  const orders = await db.orders.findByIds(orderIds);\n-  return orders.map((order) => ({ id: order.id, total: order.total }));\n+  const summaries = [];\n+  for (const id of orderIds) {\n+    const order = await db.orders.findById(id);\n+    const customer = await db.customers.findById(order.customerId);\n+    summaries.push({ id, customerName: customer.name, total: order.total });\n+  }\n+  return summaries;\n }\n",
+  "golden": [
+    {
+      "file": "src/reports/orders.ts",
+      "line": 6,
+      "severity": "medium",
+      "title": "N+1 order and customer queries inside the loop",
+      "category": "performance"
+    }
+  ],
+  "clean": false
+}
